@@ -316,8 +316,11 @@ class SmolVLM2Captioner:
         h, w = image.shape[:2]
         c = image.shape[2] if image.ndim == 3 else 1
 
-        # Luminance & contrast
-        gray = image if c == 1 else (image[:, :, 0] * 0.299 + image[:, :, 1] * 0.587 + image[:, :, 2] * 0.114)
+        # Luminance & contrast (strided subsample for O(1) <0.3ms global illumination estimation)
+        step_y = max(1, h // 128)
+        step_x = max(1, w // 128)
+        sample = image[::step_y, ::step_x]
+        gray = sample if c == 1 else (sample[:, :, 0] * 0.299 + sample[:, :, 1] * 0.587 + sample[:, :, 2] * 0.114)
         mean_lum = float(np.mean(gray))
         lum_std = float(np.std(gray))
 
@@ -400,24 +403,43 @@ class SmolVLM2Captioner:
                             env = "an outdoor urban street"
                             env_sim = max(env_sim, 0.20)
 
+                    # Suppress noisy CLIP environment guesses (e.g. concert lights on fire, blank grey smoke as studio)
+                    low_trust_envs = (
+                        "clean studio backdrop",
+                        "digital software or game hud",
+                        "printed document or title screen",
+                        "chart, presentation, or diagram",
+                    )
+                    if any(lte in env.lower() for lte in low_trust_envs) and env_sim < 0.22:
+                        env = ""
+                    if "stage, concert, or theater" in env.lower() and env_sim < 0.22 and "musician" not in subj.lower():
+                        env = ""
+
                     parts = []
-                    if env_sim >= 0.14 and env:
+                    if env_sim >= 0.16 and env:
                         parts.append(f"Scene set in {env}")
                     else:
                         parts.append("Visual scene")
 
                     # Concrete YOLO entities take priority over speculative MobileCLIP subject guesses
+                    noisy_animal_guesses = ("small rodent or mouse", "dog", "cat", "horse or livestock")
                     if count_phrases:
                         open_world_refines = (
                             "rodent", "heavy industrial", "soldiers", "spacecraft",
                             "helicopter", "athlete", "speaking", "worker", "performer",
                         )
-                        if len(class_names) == 1 and subj_sim >= 0.16 and any(k in subj for k in open_world_refines):
+                        if (
+                            len(class_names) == 1
+                            and subj_sim >= 0.19
+                            and any(k in subj for k in open_world_refines)
+                            and not ("rodent" in subj and subj_sim < 0.23)
+                        ):
                             parts.append(f"featuring {subj}")
                         else:
                             parts.append(f"featuring {', '.join(count_phrases)}")
-                    elif subj_sim >= 0.16 and subj:
-                        parts.append(f"featuring {subj}")
+                    elif subj_sim >= 0.18 and subj:
+                        if not (subj.lower() in noisy_animal_guesses and subj_sim < 0.23):
+                            parts.append(f"featuring {subj}")
 
                     event_tag = self.format_event_tag(clip_res)
                     event_clause = f" ({event_tag})" if event_tag else ""

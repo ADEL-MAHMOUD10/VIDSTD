@@ -47,12 +47,14 @@ class VideoEncoder:
         sample_fps: Optional[float] = None,
         scene_model: Optional[str] = None,
         enable_smolvlm2: Optional[bool] = None,
+        enable_audio: bool = True,
     ):
         from .config import load_settings, normalize_scene_model_name
         cfg = load_settings()
         self.gop_size = max(1, gop_size)
         self.cut_threshold = cut_threshold
         self.semantic_only = semantic_only
+        self.enable_audio = bool(enable_audio)
         default_fps = float(cfg.get("sample_fps", 2.0))
         self.sample_fps = (sample_fps if sample_fps is not None else default_fps) if semantic_only else sample_fps
         min_sc = max(2, int(round(self.sample_fps))) if (semantic_only and self.sample_fps) else 24
@@ -152,7 +154,28 @@ class VideoEncoder:
         total_est = media_info.get("estimated_frames", 0)
         est_str = f" / {total_est}" if total_est > 0 else ""
         mode_tag = f" | Mode: SEMANTIC_REF (~{self.sample_fps} FPS)" if self.semantic_only else ""
-        print(f"[*] Stream initialized: {w}x{h} @ {fps:.2f} FPS | Audio: {has_audio}{mode_tag}", flush=True)
+
+        pre_audio: Optional[Dict[str, Any]] = None
+        audio_peak_times: List[float] = []
+        audio_peak_ptr = 0
+        if self.enable_audio and isinstance(video_input, str) and os.path.exists(video_input):
+            try:
+                from .audio_panns import analyze_audio_track
+                pre_audio = analyze_audio_track(video_input)
+                if pre_audio.get("has_audio"):
+                    audio_peak_times = list(pre_audio.get("peak_times", []))
+                    audio_display = f"True (PANNs-ONNX, {len(audio_peak_times)} peaks)"
+                else:
+                    audio_display = "False (No Audio Track)"
+            except Exception as exc:
+                logger.warning("Pre-pass PANNs audio analysis failed (%s).", exc)
+                audio_display = str(has_audio)
+        elif not self.enable_audio:
+            audio_display = "OFF (--no-audio)"
+        else:
+            audio_display = str(has_audio)
+
+        print(f"[*] Stream initialized: {w}x{h} @ {fps:.2f} FPS | Audio: {audio_display}{mode_tag}", flush=True)
 
         tmp_gop_path: Optional[str] = f"{output_path}.gop.tmp" if (output_path and not self.semantic_only) else None
         tmp_gop_file = open(tmp_gop_path, "wb") if tmp_gop_path else None
@@ -162,13 +185,18 @@ class VideoEncoder:
         scene_peak_mad = 0.0
         scene_peak_frame_idx = -1
         scene_peak_frame: Optional[np.ndarray] = None
+        scene_audio_peak_frame: Optional[np.ndarray] = None
+        scene_audio_peak_candidates: List[Tuple[float, int, np.ndarray]] = []
 
         def _finalize_scene_vlm_caption(scene_end_f: int):
+            nonlocal scene_audio_peak_frame
             if not tracker.scenes:
                 return
 
-            peak_note = ""
+            peak_notes: List[str] = []
+            checked_indices: set[int] = set()
             if scene_peak_frame is not None and scene_peak_mad >= 14.0 and scene_peak_frame_idx > scene_start_f:
+                checked_indices.add(scene_peak_frame_idx)
                 try:
                     peak_clip = get_mobileclip_analyzer(scene_model=self.scene_model).analyze(scene_peak_frame)
                     if peak_clip:
@@ -176,9 +204,37 @@ class VideoEncoder:
                         evt = SmolVLM2Captioner.format_event_tag(peak_clip)
                         existing_ctx = tracker.scenes[-1].context.lower()
                         if evt and evt.lower() not in existing_ctx:
-                            peak_note = f" [Peak @ {peak_t:.2f}s: {evt}]"
+                            peak_notes.append(f"[Peak @ {peak_t:.2f}s: {evt}]")
                 except Exception as exc:
                     logger.debug("Intra-scene peak CLIP check failed (%s).", exc)
+
+            if scene_audio_peak_candidates:
+                best_ap: Optional[Tuple[float, int, np.ndarray, str]] = None
+                clip_analyzer = get_mobileclip_analyzer(scene_model=self.scene_model)
+                existing_ctx = tracker.scenes[-1].context.lower()
+                for _, ap_idx, ap_frm in scene_audio_peak_candidates:
+                    if ap_idx <= scene_start_f or ap_idx in checked_indices:
+                        continue
+                    checked_indices.add(ap_idx)
+                    try:
+                        ap_clip = clip_analyzer.analyze(ap_frm)
+                        if ap_clip:
+                            ap_evt = SmolVLM2Captioner.format_event_tag(ap_clip)
+                            if ap_evt:
+                                margin = float(ap_clip.get("event_sim", 0.0)) - float(ap_clip.get("event_calm_sim", 0.0))
+                                if best_ap is None or margin > best_ap[0]:
+                                    best_ap = (margin, ap_idx, ap_frm, ap_evt)
+                    except Exception as exc:
+                        logger.debug("Audio-guided peak CLIP check failed (%s).", exc)
+
+                if best_ap is not None:
+                    _, best_idx, best_frm, best_evt = best_ap
+                    scene_audio_peak_frame = best_frm
+                    ap_t = best_idx / max(1.0, fps)
+                    if best_evt.lower() not in existing_ctx and not any(best_evt.lower() in n.lower() for n in peak_notes):
+                        peak_notes.append(f"[Peak @ {ap_t:.2f}s: {best_evt}]")
+                elif scene_audio_peak_frame is None:
+                    scene_audio_peak_frame = scene_audio_peak_candidates[0][2]
 
             sc_dur = max(0, scene_end_f - scene_start_f) / max(1.0, fps)
             should_run_vlm = (
@@ -190,7 +246,9 @@ class VideoEncoder:
                 try:
                     vlm = get_vlm_captioner(enable_neural=True, scene_model=self.scene_model)
                     burst = list(scene_burst_frames)
-                    if scene_peak_frame is not None and len(burst) >= 2:
+                    if scene_audio_peak_frame is not None and len(burst) >= 2:
+                        burst.insert(len(burst) // 2, scene_audio_peak_frame)
+                    elif scene_peak_frame is not None and len(burst) >= 2:
                         burst.insert(len(burst) // 2, scene_peak_frame)
                     clip_caption = vlm.caption_video_clip(burst[:4], fps=fps)
                     if clip_caption and "Empty video sequence" not in clip_caption:
@@ -198,8 +256,9 @@ class VideoEncoder:
                 except Exception as exc:
                     logger.warning("SmolVLM2 clip captioning failed (%s); keeping MobileCLIP2/heuristic context.", exc)
 
-            if peak_note and peak_note.strip() not in tracker.scenes[-1].context:
-                tracker.scenes[-1].context = f"{tracker.scenes[-1].context}{peak_note}"
+            for pn in peak_notes:
+                if pn not in tracker.scenes[-1].context:
+                    tracker.scenes[-1].context = f"{tracker.scenes[-1].context} {pn}"
 
         def _record_scene_burst_frame(frm: np.ndarray):
             if not self.enable_smolvlm2:
@@ -250,6 +309,8 @@ class VideoEncoder:
                     scene_peak_mad = 0.0
                     scene_peak_frame_idx = -1
                     scene_peak_frame = None
+                    scene_audio_peak_frame = None
+                    scene_audio_peak_candidates.clear()
                     current_scene_num += 1
                     print(f"[*] Scene cut detected at frame {f_idx} ({f_idx / fps:.2f}s) -> Scene {current_scene_num:03d}", flush=True)
                     tracker.start_new_scene(f_idx, context=f"Scene cut {current_scene_num:03d}")
@@ -257,6 +318,26 @@ class VideoEncoder:
                     scene_peak_mad = mad
                     scene_peak_frame_idx = f_idx
                     scene_peak_frame = frame
+
+                if audio_peak_times and f_idx > scene_start_f:
+                    curr_t_sec = f_idx / max(1.0, fps)
+                    while audio_peak_ptr < len(audio_peak_times) and audio_peak_times[audio_peak_ptr] < curr_t_sec - 0.65:
+                        audio_peak_ptr += 1
+                    near_peak = False
+                    scan_p = audio_peak_ptr
+                    while scan_p < len(audio_peak_times) and audio_peak_times[scan_p] <= curr_t_sec + 1.05:
+                        delta_pt = audio_peak_times[scan_p] - curr_t_sec
+                        if -0.65 <= delta_pt <= 1.05:
+                            near_peak = True
+                            break
+                        scan_p += 1
+                    if near_peak and not any(idx == f_idx for _, idx, _ in scene_audio_peak_candidates):
+                        scene_audio_peak_candidates.append((float(mad), f_idx, frame))
+                        if len(scene_audio_peak_candidates) > 4:
+                            scene_audio_peak_candidates.sort(key=lambda item: item[0], reverse=True)
+                            del scene_audio_peak_candidates[4:]
+                        if scene_audio_peak_frame is None:
+                            scene_audio_peak_frame = frame
 
                 _record_scene_burst_frame(frame)
 
@@ -282,7 +363,6 @@ class VideoEncoder:
 
                 frame_view = memoryview(frame) if frame.flags["C_CONTIGUOUS"] else frame.tobytes()
                 stream_hasher.update(frame_view)
-                frame_sha = hashlib.sha256(frame_view).hexdigest()
 
                 # Determine if we must trigger an I-Frame
                 force_iframe = (
@@ -290,6 +370,12 @@ class VideoEncoder:
                     decision == "CUT" or
                     frames_in_curr_gop >= self.gop_size
                 )
+
+                from imgstd_project.core._rust_bridge import RUST_ACCEL
+                if force_iframe or RUST_ACCEL is None:
+                    frame_sha = hashlib.sha256(frame_view).hexdigest()
+                else:
+                    frame_sha = ""
 
                 if force_iframe and f_idx > 0:
                     self._close_gop(
@@ -341,17 +427,24 @@ class VideoEncoder:
                     p_frame_count += 1
                     sem_delta = tracker.propagate_pframe(f_idx, frame, prev_frame, mad=mad)
 
-                    # Zero-allocation modulo-256 temporal pixel difference + YCoCg-R decorrelation
-                    if pred_buf is None or pred_buf.shape != frame.shape:
-                        pred_buf = np.empty(frame.shape, dtype=np.uint8)
-                    np.subtract(frame, prev_frame, out=pred_buf, dtype=np.uint8)
+                    if RUST_ACCEL is not None:
+                        delta_b85, frame_sha = RUST_ACCEL.encode_pframe_delta_rs(
+                            np.ascontiguousarray(frame, dtype=np.uint8),
+                            np.ascontiguousarray(prev_frame, dtype=np.uint8),
+                            1,
+                        )
+                    else:
+                        # Zero-allocation modulo-256 temporal pixel difference + YCoCg-R decorrelation
+                        if pred_buf is None or pred_buf.shape != frame.shape:
+                            pred_buf = np.empty(frame.shape, dtype=np.uint8)
+                        np.subtract(frame, prev_frame, out=pred_buf, dtype=np.uint8)
 
-                    if c == 3:
-                        pred_buf[:, :, 0] -= pred_buf[:, :, 1]
-                        pred_buf[:, :, 2] -= pred_buf[:, :, 1]
+                        if c == 3:
+                            pred_buf[:, :, 0] -= pred_buf[:, :, 1]
+                            pred_buf[:, :, 2] -= pred_buf[:, :, 1]
 
-                    compressed_delta = self._cctx.compress(memoryview(pred_buf))
-                    delta_b85 = b85encode(compressed_delta)
+                        compressed_delta = self._cctx.compress(memoryview(pred_buf))
+                        delta_b85 = b85encode(compressed_delta)
 
                     f_line = f"F:{f_idx}|TYPE:P|SHA256:{frame_sha}|SEM_DELTA:{sem_delta}|RES_DELTA_Z85:{delta_b85}"
                     curr_gop_frames.append(f_line)
@@ -382,6 +475,29 @@ class VideoEncoder:
             sample_step = media_info.get("sample_step", 1)
             cam_events = cam_tracker.compile_timeline_events(sample_step=sample_step)
             tracker.set_camera_events(cam_events)
+
+            audio_events_count = 0
+            if pre_audio is not None and pre_audio.get("has_audio"):
+                try:
+                    from .audio_panns import aggregate_audio_for_scenes, fuse_visual_and_audio_scene
+                    aud_res = aggregate_audio_for_scenes(pre_audio, tracker.scenes, fps=fps)
+                    if aud_res.get("has_audio"):
+                        scene_audio = aud_res.get("scene_audio", {})
+                        for sc in tracker.scenes:
+                            sc_info = scene_audio.get(sc.scene_num)
+                            if sc_info is not None:
+                                sc.context = fuse_visual_and_audio_scene(sc.context, sc_info)
+                                pk = sc_info.get("peak_event")
+                                if pk is not None and pk[2] >= 0.35:
+                                    pk_t, pk_tag, pk_sc = pk
+                                    note = f"[Audio Peak @ {pk_t:.2f}s: {pk_tag} ({pk_sc:.2f})]"
+                                    if note not in sc.context:
+                                        sc.context = f"{sc.context} {note}"
+                        tracker.set_audio_events(aud_res.get("audio_events", []))
+                        audio_events_count = len(tracker.audio_events)
+                        print(f"[+] Audio-visual fusion complete: {audio_events_count} foreground audio events aligned to scenes.", flush=True)
+                except Exception as exc:
+                    logger.warning("PANNs scene alignment failed (%s); continuing with visual-only timeline.", exc)
 
             # -------------------------------------------------------------
             # Container Assembly & Exact Byte Offsets
@@ -531,6 +647,7 @@ class VideoEncoder:
             "encode_time_ms": round(t_elapsed, 2),
             "stream_sha256": stream_sha,
             "output_size_bytes": output_size_bytes,
+            "audio_events_count": audio_events_count,
             "scene_model": self.scene_model,
             "smolvlm2_enabled": self.enable_smolvlm2,
             "timeline_summary": tracker.to_json_summary()
@@ -669,23 +786,30 @@ class VideoDecoder:
                 if current_frame is None:
                     raise ValueError("Malformed GOP: P-frame precedes keyframe I.")
                 delta_b85 = f_map["RES_DELTA_Z85"]
-                delta_raw = self._dctx.decompress(b85decode(delta_b85), max_output_size=expected_delta_bytes)
-                if len(delta_raw) != expected_delta_bytes:
-                    raise ValueError(f"Corrupted P-frame delta payload on frame {idx}: expected {expected_delta_bytes} bytes, got {len(delta_raw)}.")
-                pred = np.frombuffer(delta_raw, dtype=np.uint8).reshape(h, w, c)
-
-                if c == 3:
-                    Co = pred[:, :, 0]
-                    G = pred[:, :, 1]
-                    Cg = pred[:, :, 2]
-                    D_t = np.empty_like(pred)
-                    D_t[:, :, 0] = np.add(G, Co, dtype=np.uint8)
-                    D_t[:, :, 1] = G
-                    D_t[:, :, 2] = np.add(G, Cg, dtype=np.uint8)
+                from imgstd_project.core._rust_bridge import RUST_ACCEL
+                if RUST_ACCEL is not None:
+                    current_frame = RUST_ACCEL.decode_pframe_delta_rs(
+                        delta_b85,
+                        np.ascontiguousarray(current_frame, dtype=np.uint8),
+                    )
                 else:
-                    D_t = pred
+                    delta_raw = self._dctx.decompress(b85decode(delta_b85), max_output_size=expected_delta_bytes)
+                    if len(delta_raw) != expected_delta_bytes:
+                        raise ValueError(f"Corrupted P-frame delta payload on frame {idx}: expected {expected_delta_bytes} bytes, got {len(delta_raw)}.")
+                    pred = np.frombuffer(delta_raw, dtype=np.uint8).reshape(h, w, c)
 
-                current_frame = np.add(current_frame, D_t, dtype=np.uint8)
+                    if c == 3:
+                        Co = pred[:, :, 0]
+                        G = pred[:, :, 1]
+                        Cg = pred[:, :, 2]
+                        D_t = np.empty_like(pred)
+                        D_t[:, :, 0] = np.add(G, Co, dtype=np.uint8)
+                        D_t[:, :, 1] = G
+                        D_t[:, :, 2] = np.add(G, Cg, dtype=np.uint8)
+                    else:
+                        D_t = pred
+
+                    current_frame = np.add(current_frame, D_t, dtype=np.uint8)
 
             if idx == frame_index:
                 target_frame = current_frame
@@ -821,23 +945,30 @@ class VideoDecoder:
                             if current_frame is None:
                                 raise ValueError("Malformed GOP: P-frame precedes keyframe I.")
                             delta_b85 = f_map["RES_DELTA_Z85"]
-                            delta_raw = self._dctx.decompress(b85decode(delta_b85), max_output_size=expected_delta_bytes)
-                            if len(delta_raw) != expected_delta_bytes:
-                                raise ValueError(f"Corrupted P-frame delta payload on frame {idx}.")
-                            pred = np.frombuffer(delta_raw, dtype=np.uint8).reshape(h, w, c)
-
-                            if c == 3:
-                                Co = pred[:, :, 0]
-                                G = pred[:, :, 1]
-                                Cg = pred[:, :, 2]
-                                D_t = np.empty_like(pred)
-                                D_t[:, :, 0] = np.add(G, Co, dtype=np.uint8)
-                                D_t[:, :, 1] = G
-                                D_t[:, :, 2] = np.add(G, Cg, dtype=np.uint8)
+                            from imgstd_project.core._rust_bridge import RUST_ACCEL
+                            if RUST_ACCEL is not None:
+                                current_frame = RUST_ACCEL.decode_pframe_delta_rs(
+                                    delta_b85,
+                                    np.ascontiguousarray(current_frame, dtype=np.uint8),
+                                )
                             else:
-                                D_t = pred
+                                delta_raw = self._dctx.decompress(b85decode(delta_b85), max_output_size=expected_delta_bytes)
+                                if len(delta_raw) != expected_delta_bytes:
+                                    raise ValueError(f"Corrupted P-frame delta payload on frame {idx}.")
+                                pred = np.frombuffer(delta_raw, dtype=np.uint8).reshape(h, w, c)
 
-                            current_frame = np.add(current_frame, D_t, dtype=np.uint8)
+                                if c == 3:
+                                    Co = pred[:, :, 0]
+                                    G = pred[:, :, 1]
+                                    Cg = pred[:, :, 2]
+                                    D_t = np.empty_like(pred)
+                                    D_t[:, :, 0] = np.add(G, Co, dtype=np.uint8)
+                                    D_t[:, :, 1] = G
+                                    D_t[:, :, 2] = np.add(G, Cg, dtype=np.uint8)
+                                else:
+                                    D_t = pred
+
+                                current_frame = np.add(current_frame, D_t, dtype=np.uint8)
 
                         recon_sha = IntegrityVerifier.compute_sha256(current_frame)
                         if recon_sha == f_sha:
@@ -1010,11 +1141,12 @@ class VideoInspector:
             ln = hdr["TIMELINE_LEN"]
             timeline_str = stream_bytes[off:off + ln].decode("utf-8")
 
-        # Parse timeline block into scenes, tracked objects, texts, and camera motion
+        # Parse timeline block into scenes, tracked objects, texts, audio events, and camera motion
         scenes = []
         tracked_objects = []
         text_events = []
         camera_motion_events = []
+        audio_events = []
 
         for line in timeline_str.strip().split("\n"):
             line = line.strip()
@@ -1044,6 +1176,21 @@ class VideoInspector:
                     "type": cm.get("TYPE", "Static"),
                     "time": cm.get("TIME", ""),
                     "frames": cm.get("FRAMES", "")
+                })
+            elif line.startswith("AUD_EVT:"):
+                parts = self._split_unescaped_pipes(line)
+                am = {}
+                for p in parts:
+                    if ":" in p:
+                        k, v = p.split(":", 1)
+                        am[k] = v
+                a_id = parts[0].replace("AUD_EVT:", "").strip()
+                audio_events.append({
+                    "audio_id": a_id,
+                    "frames": am.get("FRAMES", ""),
+                    "time": am.get("TIME", ""),
+                    "dominant": am.get("DOMINANT", ""),
+                    "tags": self._unescape_quoted(am.get("TAGS", ""))
                 })
             elif line.startswith("TRK:"):
                 parts = self._split_unescaped_pipes(line)
@@ -1108,7 +1255,8 @@ class VideoInspector:
             "scenes": scenes,
             "tracked_objects": tracked_objects,
             "text_events": text_events,
-            "camera_motion_events": camera_motion_events
+            "camera_motion_events": camera_motion_events,
+            "audio_events": audio_events,
         }
 
     def get_overview(self, vidstd_source: str) -> Dict[str, Any]:
@@ -1161,6 +1309,7 @@ class VideoInspector:
             "all_detected_classes": detected_classes,
             "on_screen_text": unique_texts[:10],
             "camera_motion": full.get("camera_motion_events", []),
+            "audio_events": full.get("audio_events", []),
             "overview_time_ms": round(t_elapsed, 3)
         }
 
@@ -1324,6 +1473,7 @@ def encode_video_to_vidstd(
     sample_fps: Optional[float] = None,
     scene_model: Optional[str] = None,
     enable_smolvlm2: Optional[bool] = None,
+    enable_audio: bool = True,
 ) -> Tuple[str, Dict[str, Any]]:
     encoder = VideoEncoder(
         gop_size=gop_size,
@@ -1332,6 +1482,7 @@ def encode_video_to_vidstd(
         sample_fps=sample_fps,
         scene_model=scene_model,
         enable_smolvlm2=enable_smolvlm2,
+        enable_audio=enable_audio,
     )
     return encoder.encode(video_input, output_path=output_path)
 

@@ -150,6 +150,22 @@ class SceneCutDetector:
         self._frames_since_last_cut += 1
 
         # Evaluate 64x64 MAD first (avoids scanning 6.2MB+ on moving 1080p frames)
+        from imgstd_project.core._rust_bridge import RUST_ACCEL
+        if RUST_ACCEL is not None:
+            mad, is_exact = RUST_ACCEL.eval_scene_mad_and_eq_rs(
+                np.ascontiguousarray(curr_frame, dtype=np.uint8),
+                np.ascontiguousarray(prev_frame, dtype=np.uint8),
+            )
+            if is_exact:
+                return "S", 0.0
+            if mad >= self.cut_threshold and self._frames_since_last_cut >= self.min_scene_len:
+                curr_u8 = cv2.resize(curr_frame, (64, 64), interpolation=cv2.INTER_NEAREST)
+                prev_u8 = cv2.resize(prev_frame, (64, 64), interpolation=cv2.INTER_NEAREST)
+                if self.min_scene_len == 0 or mad >= 65.0 or self._hist_correlation(curr_u8, prev_u8) < 0.78:
+                    self._frames_since_last_cut = 0
+                    return "CUT", mad
+            return "P", mad
+
         curr_u8 = cv2.resize(curr_frame, (64, 64), interpolation=cv2.INTER_NEAREST)
         prev_u8 = cv2.resize(prev_frame, (64, 64), interpolation=cv2.INTER_NEAREST)
         mad = float(np.mean(np.abs(curr_u8.astype(np.int16) - prev_u8.astype(np.int16))))
@@ -178,6 +194,7 @@ class TemporalObjectTracker:
         self.text_tracks: List[TrackedText] = []
         self.scenes: List[SceneRecord] = []
         self.camera_events: List[Dict[str, Any]] = []
+        self.audio_events: List[Dict[str, Any]] = []
         self._next_trk_id = 1
         self._next_txt_id = 1
         self._current_scene_idx = 1
@@ -188,6 +205,10 @@ class TemporalObjectTracker:
     def set_camera_events(self, events: List[Dict[str, Any]]):
         """Attaches camera ego-motion and seismic events."""
         self.camera_events = events
+
+    def set_audio_events(self, events: List[Dict[str, Any]]):
+        """Attaches PANNs MobileNetV2 audio event timeline segments."""
+        self.audio_events = events
 
     def start_new_scene(self, start_frame: int, context: str = "General scene"):
         """Closes previous scene (and its active entity/text tracks to prevent cross-scene bleeding) and opens a new scene."""
@@ -482,6 +503,15 @@ class TemporalObjectTracker:
                 f"FRAMES:{ce.get('start_frame', 0)}->{ce.get('end_frame', 0)}"
             )
 
+        # 1c. PANNs MobileNetV2 Audio Event Timeline (AUD_EVT)
+        for ae in self.audio_events:
+            tags_esc = str(ae.get("tags_str", "")).replace('\\', '\\\\').replace('"', '\\"').replace('|', '\\|')
+            lines.append(
+                f"AUD_EVT:{ae.get('audio_id', 'AUD:001')}|FRAMES:{ae.get('start_frame', 0)}->{ae.get('end_frame', 0)}|"
+                f"TIME:{ae.get('start_time_sec', 0.0):.2f}s->{ae.get('end_time_sec', 0.0):.2f}s|"
+                f"DOMINANT:{ae.get('dominant', 'ambient')}|TAGS:\"{tags_esc}\""
+            )
+
         # 2. Tracked Objects & Structures (Event-Deduplicated Lifecycle Format)
         for trk in self.tracks:
             if not trk.action:
@@ -561,7 +591,9 @@ class TemporalObjectTracker:
                     "box": {"x": tt.box[0], "y": tt.box[1], "w": tt.box[2], "h": tt.box[3]}
                 }
                 for tt in self.text_tracks
-            ]
+            ],
+            "audio_events_count": len(self.audio_events),
+            "audio_events": self.audio_events,
         }
 
     @staticmethod

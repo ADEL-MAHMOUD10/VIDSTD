@@ -202,6 +202,7 @@ def cmd_vid_encode(args):
         sample_fps=sample_fps,
         scene_model=getattr(args, "model", None),
         enable_smolvlm2=_resolve_smolvlm2_flag(args),
+        enable_audio=not getattr(args, "no_audio", False),
     )
     print(f"[+] Video encoding finished in {metrics['encode_time_ms']} ms")
     print(f"    - Saved to:          {output_path}")
@@ -263,6 +264,10 @@ def cmd_vid_inspect(args):
             print("\n## Camera Ego-Motion")
             for cam in res["camera_motion_events"]:
                 print(f"- {cam}")
+        if res.get("audio_events"):
+            print("\n## Audio Events & Soundscape (PANNs MobileNetV2)")
+            for aud in res["audio_events"]:
+                print(f"- **{aud['audio_id']}** ({aud['time']} | {aud['dominant']}): {aud['tags']}")
         return
 
     print(f"[*] Inspecting VIDSTD stream: {args.vidstd_file}")
@@ -287,6 +292,11 @@ def cmd_vid_inspect(args):
         print(f"\n--- On-Screen Typography & Signage ({len(res['text_events'])} Events) ---")
         for tx in res["text_events"]:
             print(f"  [{tx['text_track_id']}] \"{tx['text']}\" | Time: {tx['first_frame']} to {tx['last_frame']} | Box: [{tx['box']}]")
+
+    if res.get("audio_events"):
+        print(f"\n--- Audio Events & Soundscape ({len(res['audio_events'])} Spans) ---")
+        for aud in res["audio_events"]:
+            print(f"  [{aud['audio_id']}] {aud['time']} | {aud['dominant']} -> {aud['tags']}")
 
 
 def cmd_vid_frame(args):
@@ -391,6 +401,12 @@ def cmd_setup(args):
     dl_list = [scene_res]
     if cfg.get("enable_smolvlm2"):
         dl_list.append(download_model_weights("smolvlm2", quiet=quiet))
+    try:
+        from imgstd_project.core.audio_panns import ensure_panns_assets
+        panns_onnx, _ = ensure_panns_assets(quiet=quiet)
+        dl_list.append({"model_id": "panns-mobilenetv2", "status": f"cached ({os.path.basename(panns_onnx)})"})
+    except Exception as exc:
+        dl_list.append({"model_id": "panns-mobilenetv2", "status": f"skipped ({exc})"})
 
     if quiet:
         print(json.dumps({
@@ -589,6 +605,7 @@ def main():
     venc_vlm_grp = p_venc.add_mutually_exclusive_group()
     venc_vlm_grp.add_argument("--smolvlm2", help="Enable SmolVLM2 generative VLM for this run", action="store_true")
     venc_vlm_grp.add_argument("--no-smolvlm2", help="Force disable SmolVLM2 for this run", action="store_true")
+    p_venc.add_argument("--no-audio", help="Disable PANNs MobileNetV2 audio analysis", action="store_true")
     p_venc.set_defaults(func=cmd_vid_encode)
 
     # Video Reference command (ultra-fast alias for vid-encode --semantic-only)
@@ -601,6 +618,7 @@ def main():
     vref_vlm_grp = p_vref.add_mutually_exclusive_group()
     vref_vlm_grp.add_argument("--smolvlm2", help="Enable SmolVLM2 generative VLM for this run", action="store_true")
     vref_vlm_grp.add_argument("--no-smolvlm2", help="Force disable SmolVLM2 for this run", action="store_true")
+    p_vref.add_argument("--no-audio", help="Disable PANNs MobileNetV2 audio analysis", action="store_true")
     p_vref.set_defaults(func=cmd_vid_encode, semantic_only=True, gop_size=24)
 
     # Video Inspect command
