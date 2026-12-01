@@ -74,10 +74,10 @@ source .venv/bin/activate
 # Windows PowerShell:
 # .\.venv\Scripts\Activate.ps1
 
-# Core CLI / Decoder / Inspector / OCR (lightweight, no PyTorch):
+# Core Pure-ONNX CLI / MCP / Encoder / Decoder / OCR / Audio (Zero-PyTorch & Zero-PyAV):
 pip install -e . --no-build-isolation
 
-# Full AI vision stack (YOLO11n-seg + YOLO-World + MobileCLIP2 + optional SmolVLM2):
+# Optional heavy vision/VLM extras (only needed for custom YOLO-World vocabs, SmolVLM2, or local ONNX export):
 pip install -r requirements.txt
 pip install -e . --no-build-isolation --no-deps
 ```
@@ -91,13 +91,13 @@ vidstd --help
 
 ### 2. Initialize Models (One-Time Setup or Auto-Download on Demand)
 
-Model weights are excluded from Git (`weights/` is gitignored) and downloaded cleanly on demand into `./weights` (or `~/.imgstd/weights` when installed outside a repo):
+Model weights are excluded from Git (`weights/` is gitignored) and stored cleanly inside `./weights` (or `~/.imgstd/weights` when installed outside a repo). Running `vidstd setup` fetches the Pure-ONNX weights bundle from GitHub Releases and verifies every `.onnx` / `.npz` checksum via **SHA-256** (`imgstd_project/spec/onnx_manifest.json`):
 
 ```bash
-# Pre-download core vision & audio models (YOLO11n-seg + YOLO-World + RapidOCR + MobileCLIP2 + PANNs ONNX):
+# Download & SHA-256 verify Pure-ONNX core vision + audio models (Zero-PyTorch):
 vidstd setup
 
-# Or also select & download a specific MobileCLIP2 variant and/or SmolVLM2:
+# Or also select & download a specific MobileCLIP2 variant and/or SmolVLM2 (requires [vision]/[neural]):
 vidstd setup --model mobileclip2-s2 --smolvlm2
 ```
 
