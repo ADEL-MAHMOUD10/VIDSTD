@@ -253,20 +253,41 @@ class OpenCVDNNYoloSeg:
         return results
 
 
+_STRUCTURAL_WORLD_CLASSES: List[str] = [
+    "storefront", "door", "window", "stairs", "signboard", "wall", "pavement"
+]
+
+_MISSING_CUSTOM_VISION_MSG = (
+    "Custom classes require optional vision dependencies: pip install -e '.[vision]'"
+)
+
+
+def _has_optional_vision_deps() -> bool:
+    """Checks for torch + ultralytics without importing PyTorch."""
+    import importlib.util
+    return (
+        importlib.util.find_spec("torch") is not None
+        and importlib.util.find_spec("ultralytics") is not None
+    )
+
+
 def _resolve_weight_path(weights_path: str) -> Optional[str]:
-    """Resolves a model weight file across CWD, package root, and active weights directory."""
+    """Resolves a model weight file across explicit paths, weights root, and package root."""
     import os
     from .config import get_weights_root
     pkg_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
     w_root = get_weights_root()
     base = os.path.basename(weights_path)
-    candidates = [
-        weights_path,
+    candidates = []
+    if weights_path and os.path.dirname(weights_path):
+        candidates.append(weights_path)
+    candidates.extend([
         os.path.join(w_root, base),
+        weights_path,
         os.path.join(pkg_root, base),
         os.path.join(pkg_root, weights_path),
         os.path.join(os.getcwd(), base),
-    ]
+    ])
     for p in candidates:
         if p and os.path.exists(p):
             return os.path.abspath(p)
@@ -298,7 +319,7 @@ def _configure_ultralytics_weights_dir() -> str:
 
 
 def get_yolo_model(model_path: str = "yolo11n-seg.pt") -> Any:
-    """Lazy singleton loader for YOLO11n-seg (prefers cached ONNX runtime for fast cold startup)."""
+    """Lazy singleton loader for YOLO11n-seg (prefers cached ONNX runtime for fast Zero-PyTorch startup)."""
     global _CACHED_YOLO_MODEL
     if _CACHED_YOLO_MODEL is None:
         onnx_name = model_path.replace(".pt", ".onnx") if model_path.endswith(".pt") else "yolo11n-seg.onnx"
@@ -311,23 +332,44 @@ def get_yolo_model(model_path: str = "yolo11n-seg.pt") -> Any:
                 logger.warning("ONNX YOLO11n-seg load failed (%s); falling back to PyTorch weights.", exc_onnx)
                 _CACHED_YOLO_MODEL = None
 
+        if not _has_optional_vision_deps():
+            logger.warning(
+                "YOLO11n-seg ONNX cache not found in weights/. Run 'vidstd setup' to fetch ONNX weights or install optional vision deps: pip install -e '.[vision]'."
+            )
+            return None
+
         w_root = _configure_ultralytics_weights_dir()
         resolved_pt = _resolve_weight_path(model_path)
         target_pt = resolved_pt or os.path.join(w_root, os.path.basename(model_path))
+        pt_model = None
         try:
             from ultralytics import YOLO
             # Pass bare filename when missing so Ultralytics auto-downloads directly into weights_dir
-            _CACHED_YOLO_MODEL = YOLO(resolved_pt if resolved_pt else os.path.basename(model_path))
+            pt_model = YOLO(resolved_pt if resolved_pt else os.path.basename(model_path))
         except Exception as exc:
             logger.warning("Failed to load Ultralytics YOLO model '%s' (%s).", model_path, exc)
-            _CACHED_YOLO_MODEL = None
             if not resolved_pt and os.path.exists(target_pt):
                 try:
                     from ultralytics import YOLO
-                    _CACHED_YOLO_MODEL = YOLO(target_pt)
+                    pt_model = YOLO(target_pt)
                 except Exception as exc2:
                     logger.warning("Fallback YOLO load '%s' failed (%s).", target_pt, exc2)
-                    _CACHED_YOLO_MODEL = None
+
+        # Auto-export ONNX directly into weights/ so subsequent CLI runs skip PyTorch
+        if pt_model is not None:
+            try:
+                import importlib.util
+                import shutil
+                if importlib.util.find_spec("onnx") is not None:
+                    exported = pt_model.export(format="onnx", imgsz=640, opset=17, simplify=False)
+                    if exported and os.path.exists(exported):
+                        dest_onnx = os.path.join(w_root, os.path.basename(onnx_name))
+                        shutil.move(exported, dest_onnx)
+                        _CACHED_YOLO_MODEL = OpenCVDNNYoloSeg(dest_onnx)
+                        return _CACHED_YOLO_MODEL
+            except Exception as exc_exp:
+                logger.debug("YOLO11n-seg ONNX auto-export skipped (%s).", exc_exp)
+        _CACHED_YOLO_MODEL = pt_model
     return _CACHED_YOLO_MODEL
 
 
@@ -378,10 +420,19 @@ def _set_world_classes_cached(world_model: Any, classes: List[str]) -> None:
 def get_structural_model(model_path: str = "yolov8s-worldv2.pt") -> Any:
     """
     Lazy singleton loader for secondary open-vocabulary structural sensor (YOLO-World / YOLOE).
-    Auto-downloads into weights root if weights are not yet cached.
+    Prefers Zero-PyTorch ORTYoloWorld ONNX cache before optional Ultralytics PyTorch fallback.
     """
     global _CACHED_STRUCT_MODEL
     if _CACHED_STRUCT_MODEL is None:
+        ort_struct = get_hybrid_yolo_world_ort(_STRUCTURAL_WORLD_CLASSES, model_path)
+        if ort_struct is not None:
+            _CACHED_STRUCT_MODEL = ort_struct
+            return _CACHED_STRUCT_MODEL
+
+        if not _has_optional_vision_deps():
+            logger.debug("Structural YOLO-World skipped (no cached ONNX and optional [vision] deps absent).")
+            return None
+
         _configure_ultralytics_weights_dir()
         try:
             from ultralytics import YOLO
@@ -392,9 +443,7 @@ def get_structural_model(model_path: str = "yolov8s-worldv2.pt") -> Any:
             )
             m = YOLO(resolved if resolved else os.path.basename(model_path))
             if hasattr(m, "set_classes"):
-                _set_world_classes_cached(m, [
-                    "storefront", "door", "window", "stairs", "signboard", "wall", "pavement"
-                ])
+                _set_world_classes_cached(m, _STRUCTURAL_WORLD_CLASSES)
             _CACHED_STRUCT_MODEL = m
         except Exception:
             _CACHED_STRUCT_MODEL = None
@@ -501,36 +550,44 @@ class YoloSemanticExtractor(BaseSemanticExtractor):
             if struct_model is not None:
                 try:
                     image_pred = image[:, :, :3] if (c == 4) else image
-                    s_preds = struct_model.predict(image_pred, imgsz=self.imgsz, conf=0.25, verbose=False)
-                    if s_preds and len(s_preds) > 0 and s_preds[0].boxes is not None:
-                        s_boxes = s_preds[0].boxes.xyxy.cpu().numpy()
-                        s_cls = s_preds[0].boxes.cls.cpu().numpy().astype(int)
-                        s_conf = s_preds[0].boxes.conf.cpu().numpy()
-                        world_map = {
-                            0: "0101",  # storefront
-                            1: "0102",  # door
-                            2: "0103",  # window
-                            3: "0104",  # stairs
-                            4: "0105",  # signboard
-                            5: "0106",  # wall
-                            6: "0107",  # pavement
-                        }
-                        for b_idx in range(len(s_boxes)):
-                            bx1, by1, bx2, by2 = s_boxes[b_idx].astype(int)
-                            bx1, by1 = max(0, bx1), max(0, by1)
-                            bx2, by2 = min(w_orig, bx2), min(h_orig, by2)
-                            if bx2 > bx1 and by2 > by1:
-                                sm = np.zeros((h_orig, w_orig), dtype=bool)
-                                sm[by1:by2, bx1:bx2] = True
-                                c_id = world_map.get(s_cls[b_idx], "0101")
-                                s_area = (bx2 - bx1) * (by2 - by1)
-                                s_cov = (s_area / total_pixels) * 100.0
-                                structural_candidates.append({
-                                    "mask": sm,
-                                    "class_id": c_id,
-                                    "conf": float(s_conf[b_idx]),
-                                    "prominence": "PRIMARY" if s_cov >= 5.0 else ("SECONDARY" if s_cov >= 1.5 else "MINOR_DETAIL")
-                                })
+                    world_map = {
+                        0: "0101",  # storefront
+                        1: "0102",  # door
+                        2: "0103",  # window
+                        3: "0104",  # stairs
+                        4: "0105",  # signboard
+                        5: "0106",  # wall
+                        6: "0107",  # pavement
+                    }
+                    struct_dets: List[Tuple[Tuple[int, int, int, int], int, float]] = []
+                    if isinstance(struct_model, ORTYoloWorld):
+                        for det in struct_model.predict_boxes(image_pred, imgsz=self.imgsz, conf=0.25, iou=self.iou):
+                            struct_dets.append((det["xyxy"], det["cls_idx"], det["conf"]))
+                    else:
+                        s_preds = struct_model.predict(image_pred, imgsz=self.imgsz, conf=0.25, verbose=False)
+                        if s_preds and len(s_preds) > 0 and s_preds[0].boxes is not None:
+                            s_boxes = s_preds[0].boxes.xyxy.cpu().numpy()
+                            s_cls = s_preds[0].boxes.cls.cpu().numpy().astype(int)
+                            s_conf = s_preds[0].boxes.conf.cpu().numpy()
+                            for b_idx in range(len(s_boxes)):
+                                bx1, by1, bx2, by2 = s_boxes[b_idx].astype(int)
+                                struct_dets.append(((bx1, by1, bx2, by2), int(s_cls[b_idx]), float(s_conf[b_idx])))
+
+                    for (bx1, by1, bx2, by2), s_cidx, s_cval in struct_dets:
+                        bx1, by1 = max(0, bx1), max(0, by1)
+                        bx2, by2 = min(w_orig, bx2), min(h_orig, by2)
+                        if bx2 > bx1 and by2 > by1:
+                            sm = np.zeros((h_orig, w_orig), dtype=bool)
+                            sm[by1:by2, bx1:bx2] = True
+                            c_id = world_map.get(s_cidx, "0101")
+                            s_area = (bx2 - bx1) * (by2 - by1)
+                            s_cov = (s_area / total_pixels) * 100.0
+                            structural_candidates.append({
+                                "mask": sm,
+                                "class_id": c_id,
+                                "conf": float(s_cval),
+                                "prominence": "PRIMARY" if s_cov >= 5.0 else ("SECONDARY" if s_cov >= 1.5 else "MINOR_DETAIL")
+                            })
                 except Exception:
                     structural_candidates = []
 
@@ -1049,7 +1106,9 @@ def get_hybrid_yolo_world_ort(
         except Exception as exc:
             logger.debug("Cached YOLO-World ONNX load skipped (%s).", exc)
 
-    # Cross-drive safe move into portable weights cache
+    # Cross-drive safe move into portable weights cache (requires optional [vision] deps)
+    if not _has_optional_vision_deps():
+        return None
     try:
         import onnx  # noqa: F401
         import shutil
@@ -1073,6 +1132,10 @@ def get_yolo_world_model(weights_path: str = "yolov8s-worldv2.pt"):
     global _CACHED_WORLD_MODEL
     if _CACHED_WORLD_MODEL is not None:
         return _CACHED_WORLD_MODEL
+
+    if not _has_optional_vision_deps():
+        logger.debug("YOLO-World PyTorch loader skipped (optional [vision] dependencies not installed).")
+        return None
 
     _configure_ultralytics_weights_dir()
     try:
@@ -1152,6 +1215,11 @@ class YoloWorldSemanticExtractor(BaseSemanticExtractor):
         """Dynamically updates active open-vocabulary prompt at runtime."""
         self.active_classes = list(classes)
         self._custom_classes_provided = True
+        if get_hybrid_yolo_world_ort(self.active_classes, self.model_path) is not None:
+            self._model_classes_set = True
+            return
+        if not _has_optional_vision_deps():
+            raise RuntimeError(_MISSING_CUSTOM_VISION_MSG)
         model = get_yolo_world_model(self.model_path)
         if model is not None:
             try:
@@ -1439,9 +1507,24 @@ class YoloWorldSemanticExtractor(BaseSemanticExtractor):
                     "conf": float(c_score), "source": "open_vocab"
                 })
         else:
-            # Explicit custom vocabulary path
-            world_model = get_yolo_world_model(self.model_path)
-            if world_model is not None:
+            # Explicit custom vocabulary path: prefer cached Zero-PyTorch ORTYoloWorld first
+            ort_custom = get_hybrid_yolo_world_ort(self.active_classes, self.model_path)
+            custom_dets: List[Tuple[Tuple[int, int, int, int], int, float]] = []
+            if ort_custom is not None:
+                try:
+                    for det in ort_custom.predict_boxes(image_pred, imgsz=self.imgsz, conf=self.conf, iou=self.iou):
+                        custom_dets.append((det["xyxy"], det["cls_idx"], det["conf"]))
+                except Exception as exc:
+                    logger.warning("Custom YOLO-World ONNX inference failed (%s); checking PyTorch fallback.", exc)
+                    custom_dets = []
+                    ort_custom = None
+
+            if ort_custom is None:
+                if not _has_optional_vision_deps():
+                    raise RuntimeError(_MISSING_CUSTOM_VISION_MSG)
+                world_model = get_yolo_world_model(self.model_path)
+                if world_model is None:
+                    raise RuntimeError(_MISSING_CUSTOM_VISION_MSG)
                 try:
                     if not self._model_classes_set:
                         _set_world_classes_cached(world_model, self.active_classes)
@@ -1454,24 +1537,29 @@ class YoloWorldSemanticExtractor(BaseSemanticExtractor):
                         conf_scores = boxes.conf.cpu().numpy()
                         for i in range(min(16, len(cls_indices))):
                             x1, y1, x2, y2 = [int(v) for v in xyxy[i]]
-                            bx = max(0, min(w_orig - 1, x1))
-                            by = max(0, min(h_orig - 1, y1))
-                            bw = max(1, min(w_orig - bx, x2 - x1))
-                            bh = max(1, min(h_orig - by, y2 - y1))
-                            raw_nm = self.active_classes[cls_indices[i]] if cls_indices[i] < len(self.active_classes) else "object"
-                            if raw_nm == "bowl" and is_deep_space:
-                                raw_nm = "planet earth"
-                            v_info = OPEN_VOCAB_MAP.get(raw_nm.lower(), ("0899", raw_nm.title(), "General"))
-                            m = np.zeros((h_orig, w_orig), dtype=bool)
-                            m[by:by + bh, bx:bx + bw] = True
-                            candidates.append({
-                                "mask": m, "bbox": (bx, by, bw, bh), "area": bw * bh,
-                                "cls_id": v_info[0], "raw_name": raw_nm,
-                                "cls_name": v_info[1], "category": v_info[2],
-                                "conf": float(conf_scores[i]), "source": "custom_world"
-                            })
+                            custom_dets.append(((x1, y1, x2, y2), int(cls_indices[i]), float(conf_scores[i])))
+                except RuntimeError:
+                    raise
                 except Exception as exc:
-                    logger.warning("YOLO11n-seg hybrid inference failed (%s).", exc)
+                    logger.warning("YOLO-World custom vocabulary inference failed (%s).", exc)
+
+            for (x1, y1, x2, y2), c_idx, c_score in custom_dets[:16]:
+                bx = max(0, min(w_orig - 1, x1))
+                by = max(0, min(h_orig - 1, y1))
+                bw = max(1, min(w_orig - bx, x2 - x1))
+                bh = max(1, min(h_orig - by, y2 - y1))
+                raw_nm = self.active_classes[c_idx] if c_idx < len(self.active_classes) else "object"
+                if raw_nm == "bowl" and is_deep_space:
+                    raw_nm = "planet earth"
+                v_info = OPEN_VOCAB_MAP.get(raw_nm.lower(), ("0899", raw_nm.title(), "General"))
+                m = np.zeros((h_orig, w_orig), dtype=bool)
+                m[by:by + bh, bx:bx + bw] = True
+                candidates.append({
+                    "mask": m, "bbox": (bx, by, bw, bh), "area": bw * bh,
+                    "cls_id": v_info[0], "raw_name": raw_nm,
+                    "cls_name": v_info[1], "category": v_info[2],
+                    "conf": float(c_score), "source": "custom_world"
+                })
 
         if candidates:
             # Layer back-to-front (largest area first, smaller foreground objects painted on top)
