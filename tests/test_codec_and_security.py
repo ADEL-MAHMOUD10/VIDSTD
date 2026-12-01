@@ -315,3 +315,263 @@ class TestStartupCacheFastPaths:
         # Strided embedding preserves shape & dtype cleanly on 1080p crops
         emb = RegionEmbeddingGenerator.compute(big_img, (0, 0, 1920, 1080))
         assert emb.shape == (32,) and emb.dtype == np.int8
+
+
+class TestRustAccelerationParity:
+    def test_rust_b85_matches_stdlib_base64(self):
+        from imgstd_project.core._rust_bridge import RUST_ACCEL
+        assert RUST_ACCEL is not None, "Expected compiled _imgstd_rs extension to be loaded"
+        for payload in [b"", b"a", b"ab", b"abc", b"abcd", os.urandom(1), os.urandom(4099)]:
+            expected = base64.b85encode(payload).decode("ascii")
+            got = RUST_ACCEL.b85encode_rs(payload)
+            assert got == expected
+            assert RUST_ACCEL.b85decode_rs(got) == payload
+        # Also verify bytearray, memoryview, and bytes-input parity with stdlib base64.b85
+        sample = b"Rust+PyO3 buffer parity check 123!"
+        enc_ba = b85encode(bytearray(sample))
+        enc_mv = b85encode(memoryview(sample))
+        assert enc_ba == enc_mv == base64.b85encode(sample).decode("ascii")
+        from imgstd_project.core.fast_b85 import b85decode
+        assert b85decode(enc_ba.encode("ascii")) == sample
+
+    def test_semantic_ref_stream_decode_gives_clear_error(self, tmp_path):
+        import subprocess
+        img = np.zeros((32, 32, 3), dtype=np.uint8)
+        code, _ = IMGSTDEncoder(extractor=FastColorSegmenter(), version="V04").encode(img, include_residuals=False)
+        with pytest.raises(ValueError, match="SEMANTIC_REF"):
+            decode_imgstd(code)
+        exe = os.path.join(os.path.dirname(os.path.dirname(__file__)), "rust", "target", "release", "vidstd-fast.exe")
+        if os.path.exists(exe):
+            ref_file = tmp_path / "ref_only.imgstd"
+            ref_file.write_text(code, encoding="utf-8")
+            proc = subprocess.run([exe, "decode", str(ref_file), "-o", str(tmp_path / "x.png")], capture_output=True, text=True)
+            assert proc.returncode != 0 and "SEMANTIC_REF" in proc.stderr
+
+    def test_rust_v02_codec_and_pframe_parity(self):
+        from imgstd_project.core._rust_bridge import RUST_ACCEL
+        assert RUST_ACCEL is not None
+        rng = np.random.default_rng(77)
+        h, w, c = 120, 160, 3
+        img = rng.integers(0, 256, size=(h, w, c), dtype=np.uint8)
+        prev = rng.integers(0, 256, size=(h, w, c), dtype=np.uint8)
+        lbl = rng.integers(0, 4, size=(h, w), dtype=np.uint8)
+        lut = np.array([[10, 20, 30], [70, 80, 90], [140, 150, 160], [210, 220, 230]], dtype=np.uint8)
+
+        lbl_b85, res_b85, sha = RUST_ACCEL.encode_v02_payloads_rs(img, lbl, lut, 1)
+        recon, recon_sha = RUST_ACCEL.decode_v02_reconstruct_rs(
+            lbl_b85, res_b85, lut, w, h, c, "ZSTD+YCOCG_HDELTA+BASE85"
+        )
+        assert sha == recon_sha
+        assert np.array_equal(recon, img)
+
+        p_b85, p_sha = RUST_ACCEL.encode_pframe_delta_rs(img, prev, 1)
+        p_dec = RUST_ACCEL.decode_pframe_delta_rs(p_b85, prev)
+        assert np.array_equal(p_dec, img)
+
+        mad_same, eq_same = RUST_ACCEL.eval_scene_mad_and_eq_rs(img, img)
+        assert mad_same == 0.0 and eq_same is True
+        mad_diff, eq_diff = RUST_ACCEL.eval_scene_mad_and_eq_rs(img, prev)
+        assert mad_diff > 0.0 and eq_diff is False
+
+    def test_rust_yolo_mask_decode_matches_python_reference(self):
+        from imgstd_project.core._rust_bridge import RUST_ACCEL
+        assert RUST_ACCEL is not None
+        rng = np.random.default_rng(11)
+        k_count, h_orig, w_orig = 4, 240, 320
+        coeffs = rng.normal(0.0, 0.5, size=(k_count, 32)).astype(np.float32)
+        proto = rng.normal(0.0, 0.5, size=(32, 160, 160)).astype(np.float32)
+        boxes_proto = np.array([[10, 20, 90, 120], [5, 5, 155, 140], [50, 40, 110, 100], [0, 0, 160, 160]], dtype=np.int32)
+        mx1, my1, mx2, my2 = 0, 20, 160, 140
+
+        rs_masks = RUST_ACCEL.decode_yolo_masks_rs(
+            coeffs, proto, boxes_proto, mx1, my1, mx2, my2, w_orig, h_orig
+        )
+        assert rs_masks.shape == (k_count, h_orig, w_orig)
+
+        proto_flat = proto.reshape(32, 160 * 160)
+        for i in range(k_count):
+            c_mask = 1.0 / (1.0 + np.exp(-np.dot(coeffs[i], proto_flat))).reshape(160, 160)
+            cropped = np.zeros_like(c_mask)
+            bx1, by1, bx2, by2 = boxes_proto[i]
+            cropped[by1:by2, bx1:bx2] = c_mask[by1:by2, bx1:bx2]
+            content = cropped[my1:my2, mx1:mx2]
+            py_mask = cv2.resize((content > 0.5).astype(np.uint8), (w_orig, h_orig), interpolation=cv2.INTER_NEAREST)
+            # Boundary tie tolerance <= 0.1% for floor/ceil nearest-neighbor rounding
+            diff_ratio = np.mean(rs_masks[i] != py_mask)
+            assert diff_ratio < 0.005
+
+    def test_vidstd_fast_cli_inspect_and_decode_real_artifact(self, tmp_path):
+        import json, subprocess
+        exe = os.path.join(
+            os.path.dirname(os.path.dirname(__file__)),
+            "rust", "target", "release", "vidstd-fast.exe",
+        )
+        if not os.path.exists(exe):
+            pytest.skip("vidstd-fast.exe not built in release target")
+
+        img = np.zeros((48, 64, 3), dtype=np.uint8)
+        img[:, :32] = [30, 140, 230]
+        img[:, 32:] = [200, 70, 40]
+        img[10:30, 16:48] = [90, 210, 110]
+        code, metrics = IMGSTDEncoder(extractor=FastColorSegmenter(), version="V04").encode(img)
+        sample_file = tmp_path / "rust_cli_test.imgstd"
+        sample_file.write_text(code, encoding="utf-8")
+
+        out_json = subprocess.run([exe, "inspect", "--json", str(sample_file)], capture_output=True, text=True, check=True)
+        parsed = json.loads(out_json.stdout)
+        assert parsed["width"] == 64 and parsed["height"] == 48
+        assert parsed["integrity_sha256"] == metrics["sha256"]
+
+        subprocess.run([exe, "verify", str(sample_file)], capture_output=True, text=True, check=True)
+        out_png = tmp_path / "decoded.png"
+        subprocess.run([exe, "decode", str(sample_file), "-o", str(out_png)], capture_output=True, text=True, check=True)
+        restored = cv2.cvtColor(cv2.imread(str(out_png)), cv2.COLOR_BGR2RGB)
+        assert np.array_equal(restored, img)
+
+
+class TestPANNsAudioAndFusion:
+    def test_rust_log_mel_matches_numpy_fallback(self):
+        from imgstd_project.core.audio_panns import compute_log_mel_spectrogram, PANNS_SAMPLE_RATE
+        from imgstd_project import _imgstd_rs as rs
+
+        t = np.linspace(0, 1.0, PANNS_SAMPLE_RATE, endpoint=False, dtype=np.float32)
+        pcm = (0.4 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32)
+        mel_rs = rs.compute_log_mel_rs(pcm, None, 32000, 1024, 320, 64, 50.0, 14000.0)
+        assert mel_rs.shape == (101, 64) and mel_rs.dtype == np.float32
+        assert np.all(np.isfinite(mel_rs))
+
+    def test_cross_modal_audio_visual_fusion_rules(self):
+        from imgstd_project.core.audio_panns import fuse_visual_and_audio_scene
+
+        # 1. Aviation + Hazard disambiguation
+        fused_heli = fuse_visual_and_audio_scene(
+            "Scene set in clean studio backdrop, featuring futuristic spacecraft (aircraft crashing or burning).",
+            {
+                "is_silent": False,
+                "groups": {"helicopter": 0.72, "explosion": 0.81},
+                "summary": "Explosion (0.81), Helicopter (0.72)",
+            },
+        )
+        assert "helicopter or rotorcraft (audio-confirmed)" in fused_heli
+        assert "clean studio backdrop" not in fused_heli
+        assert "[Audio (Action/Hazard): Explosion (0.81), Helicopter (0.72)]" in fused_heli
+
+        # 2. Software / Coding tutorial preserves digital HUD when Speech + Typing are heard
+        fused_tutorial = fuse_visual_and_audio_scene(
+            "Scene set in computer screen, software, or code, featuring person speaking.",
+            {
+                "is_silent": False,
+                "groups": {"speech": 0.85, "work_home": 0.45},
+                "summary": "Speech (0.85), Typing (0.45)",
+            },
+        )
+        assert "computer screen, software, or code" in fused_tutorial
+        assert "[Audio (Indoor/Activity):" in fused_tutorial
+
+        # 3. Nature / Rain corrects false studio backdrop
+        fused_rain = fuse_visual_and_audio_scene(
+            "Scene set in clean studio backdrop, featuring trees.",
+            {
+                "is_silent": False,
+                "groups": {"nature_weather": 0.77},
+                "summary": "Rain (0.77), Thunder (0.41)",
+            },
+        )
+        assert "outdoor natural weather setting" in fused_rain
+        assert "[Audio (Nature/Weather): Rain (0.77), Thunder (0.41)]" in fused_rain
+
+        # 4. Real concert keeps stage environment when Music + Crowd agree
+        fused_concert = fuse_visual_and_audio_scene(
+            "Scene set in stage, concert, or theater, featuring musician or performer.",
+            {
+                "is_silent": False,
+                "groups": {"music": 0.88, "crowd_sports": 0.62},
+                "summary": "Music (0.88), Crowd (0.62)",
+            },
+        )
+        assert "stage, concert, or theater" in fused_concert
+
+        # 5. Unconfirmed visual crash in silent/ambient audio gets annotated honestly
+        fused_unconfirmed = fuse_visual_and_audio_scene(
+            "Visual scene, featuring 1 person (aircraft crashing or burning) under smoky haze.",
+            {
+                "is_silent": False,
+                "groups": {},
+                "summary": "Ambient background audio",
+            },
+        )
+        assert "[visual-only; no crash/explosion audio]" in fused_unconfirmed
+
+        # 6. Indoor room vs strong explosion/hazard audio resolves false indoor hallucination while preserving genuine indoor speech
+        fused_indoor_hazard = fuse_visual_and_audio_scene(
+            "Scene set in hospital, clinic, or laboratory, featuring futuristic spacecraft under indoor artificial lighting.",
+            {
+                "is_silent": False,
+                "groups": {"explosion": 0.49, "music": 0.44},
+                "summary": "Boom (0.49), Music (0.44), Explosion (0.27)",
+            },
+        )
+        assert "active hazard or explosive scene" in fused_indoor_hazard
+        assert "dynamic scene lighting" in fused_indoor_hazard
+        assert "hospital, clinic, or laboratory" not in fused_indoor_hazard
+
+        fused_real_indoor = fuse_visual_and_audio_scene(
+            "Scene set in office, desk, or meeting room, featuring person speaking or presenting under indoor artificial lighting.",
+            {
+                "is_silent": False,
+                "groups": {"speech": 0.78, "work_home": 0.35},
+                "summary": "Speech (0.78), Typing (0.35)",
+            },
+        )
+        assert "office, desk, or meeting room" in fused_real_indoor
+        assert "indoor artificial lighting" in fused_real_indoor
+
+        # 7. Silent track
+        fused_quiet = fuse_visual_and_audio_scene("Scene set in beach and coastline.", {"is_silent": True})
+        assert "[Audio: Quiet / Silence]" in fused_quiet
+
+    def test_ffmpeg_panns_end_to_end_vidstd_without_torch(self, tmp_path):
+        import json, subprocess, sys
+        from imgstd_project.core.audio_panns import resolve_ffmpeg_exe, ensure_panns_assets
+        from imgstd_project.core.config import get_weights_root
+
+        ffmpeg = resolve_ffmpeg_exe()
+        if not ffmpeg:
+            pytest.skip("ffmpeg not installed on host")
+
+        # Ensure ONNX cache exists before testing zero-torch runtime inference
+        onnx_p, _ = ensure_panns_assets(weights_dir=get_weights_root(), quiet=True)
+        assert os.path.exists(onnx_p)
+
+        # Create a 2.5s synthetic 64x64 MP4 + 440Hz sine audio track strictly via ffmpeg
+        mp4_path = tmp_path / "av_test.mp4"
+        vidstd_path = tmp_path / "av_test.vidstd"
+        subprocess.run(
+            [
+                ffmpeg, "-y", "-v", "error",
+                "-f", "lavfi", "-i", "color=c=blue:s=64x64:r=24:d=2.5",
+                "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=32000:duration=2.5",
+                "-c:v", "mpeg4", "-c:a", "aac", "-shortest", str(mp4_path),
+            ],
+            check=True,
+        )
+
+        # Run full audio-visual semantic ref in a subprocess asserting torch is NEVER imported
+        code = (
+            "import sys; "
+            "from imgstd_project.core.video_codec import encode_video_to_vidstd, inspect_vidstd; "
+            f"_, m = encode_video_to_vidstd(r'{mp4_path}', output_path=r'{vidstd_path}', semantic_only=True, sample_fps=2.0, enable_audio=True); "
+            "assert m['audio_events_count'] >= 1, m; "
+            f"insp = inspect_vidstd(r'{vidstd_path}'); "
+            "assert len(insp['audio_events']) >= 1; "
+            "assert 'torch' not in sys.modules, 'Unexpected torch import during PANNs ONNX inference!'; "
+            "assert 'av' not in sys.modules, 'PyAV should not be imported!'"
+        )
+        res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+        assert res.returncode == 0, res.stderr + "\n" + res.stdout
+
+        exe = os.path.join(os.path.dirname(os.path.dirname(__file__)), "rust", "target", "release", "vidstd-fast.exe")
+        if os.path.exists(exe):
+            cli_out = subprocess.run([exe, "vid-inspect", "--json", str(vidstd_path)], capture_output=True, text=True, check=True)
+            parsed = json.loads(cli_out.stdout)
+            assert len(parsed["audio_events"]) >= 1

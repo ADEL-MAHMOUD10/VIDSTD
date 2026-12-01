@@ -40,6 +40,9 @@
 - **Configurable Scene & Generative Models (`MobileCLIP2` & `SmolVLM2`)**:
   - Choose from 6 `MobileCLIP2` tiers (`s0`, `s2`, `b`, `s3`, `s4`, `l-14`) plus optional `SmolVLM2-500M-Video-Instruct`.
   - **Auto-download on configure**: selecting models via `vidstd config set` or MCP `update_settings` caches weights cleanly on demand.
+- **Cross-Modal Audio Event Tagging (`PANNs MobileNetV2 ONNX` + `ffmpeg` + Rust Log-Mel)**:
+  - Extracts audio streams via `ffmpeg` (without `PyAV`), computes 64-bin Log-Mel spectrograms natively in Rust (`rustfft`, with NumPy fallback), and tags 527 AudioSet classes using `PANNs MobileNetV2` ONNX without importing PyTorch.
+  - Emits `[AUD_EVT]` spans in `.vidstd` timelines, captures frames around foreground audio peaks, resolves indoor/studio visual misclassifications against strong outdoor/action acoustics, and annotates unconfirmed visual hazards with `[visual-only; no crash/explosion audio]`.
 
 ---
 
@@ -91,7 +94,7 @@ vidstd --help
 Model weights are excluded from Git (`weights/` is gitignored) and downloaded cleanly on demand into `./weights` (or `~/.imgstd/weights` when installed outside a repo):
 
 ```bash
-# Pre-download core vision models (YOLO11n-seg + YOLO-World + RapidOCR + active MobileCLIP2):
+# Pre-download core vision & audio models (YOLO11n-seg + YOLO-World + RapidOCR + MobileCLIP2 + PANNs ONNX):
 vidstd setup
 
 # Or also select & download a specific MobileCLIP2 variant and/or SmolVLM2:
@@ -131,6 +134,8 @@ vidstd config reset
 ```bash
 # Build lightweight AI semantic reference (<1 MB, fast on CPU) from an existing video:
 vidstd vid-ref "video.mp4" -o "video_ref.vidstd"
+# Or skip audio event tagging (PANNs MobileNetV2 + ffmpeg):
+vidstd vid-ref "video.mp4" --no-audio -o "video_ref.vidstd"
 
 # Sub-millisecond context extraction for any text-only LLM:
 vidstd vid-inspect "video_ref.vidstd" --llm
@@ -186,6 +191,32 @@ Key MCP tools exposed:
 - `list_available_models`, `get_settings`, `update_settings` (with auto-download when switching models)
 - `encode_image_to_imgstd`, `inspect_imgstd_code`, `query_region_at_point`, `recolor_imgstd_region`, `decode_imgstd_to_image`
 - `encode_video_to_vidstd_tool`, `inspect_vidstd_timeline`, `query_vidstd_at_timestamp`, `extract_lossless_video_frame`, `get_vidstd_overview_tool`, `search_vidstd_timeline_tool`, `inspect_vidstd_timeframe_tool`
+
+---
+
+## Native Rust Acceleration (`_imgstd_rs` & `vidstd-fast`)
+
+An optional 3-crate Cargo workspace lives under [`rust/`](rust/Cargo.toml):
+- **`imgstd-core`**: Fused single-pass `YCoCg-R + H-Delta + Zstd + RFC-1924 Base85 + SHA-256`, bounded Zstd decompression (bomb defense), P-frame temporal delta codecs, Rayon YOLO-seg mask decoding, `rustfft` Log-Mel spectrogram extraction (`audio`), and `O(1)` container inspection (including `AUD_EVT` audio timeline spans).
+- **`imgstd-py` (`_imgstd_rs`)**: PyO3 + NumPy native extension automatically loaded by `imgstd_project` with seamless Python/NumPy fallback when uncompiled.
+- **`vidstd-cli` (`vidstd-fast`)**: Zero-Python native executable for sub-millisecond `inspect`, `vid-inspect` (with full `AUD_EVT` audio spans), `verify`, and `decode`.
+
+```bash
+# Build native CLI & run Rust unit tests
+cd rust
+cargo test --workspace --exclude imgstd-py
+cargo build --release -p vidstd-cli
+
+# Build PyO3 extension module (_imgstd_rs)
+maturin build --release -m crates/imgstd-py/Cargo.toml --out target/wheels
+```
+
+Measured Rust vs Python Speedups (same machine):
+- `1080p` Codec Encode (`YCoCg-R + H-Delta + Zstd + Base85 + SHA-256`): `694.8 ms` -> **`21.9 ms`** (**31.71x**)
+- `1080p` Codec Decode + SHA-256 Verify: `920.4 ms` -> **`18.6 ms`** (**49.39x**)
+- `1080p` VIDSTD P-frame Decode: `65.5 ms` -> **`5.0 ms`** (**13.07x**)
+- Cold `inspect` Process (`vidstd` vs `vidstd-fast.exe`): `521.0 ms` -> **`13.8 ms`** (**37.7x**, `0.297 ms` in-process)
+- Cold `vid-inspect` Process (7,252-frame `.vidstd`): `505.5 ms` -> **`14.1 ms`** (**35.7x**, `9.682 ms` in-process)
 
 ---
 

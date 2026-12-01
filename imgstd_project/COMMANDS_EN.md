@@ -22,9 +22,11 @@ vidstd --help
 ## 2. Video Commands (`VIDSTD`)
 
 ### A) Build Fast Lightweight AI Reference (`< 1 MB`, ~2 min for 5-min 1080p on CPU)
-When you already have the original video and want a structured semantic reference for any Non-Vision LLM:
+When you already have the original video and want a structured semantic + audio reference (visual scenes + `ffmpeg` / `PANNs MobileNetV2 ONNX` soundscape) for any Non-Vision LLM:
 ```bash
 vidstd vid-ref "video.mp4" -o "video_ref.vidstd"
+# Skip audio tagging if desired:
+vidstd vid-ref "video.mp4" --no-audio -o "video_ref.vidstd"
 ```
 
 ### B) Sub-Millisecond Zero-Vision Inspection (`--llm` / `--json`)
