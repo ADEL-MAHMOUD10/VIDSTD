@@ -373,6 +373,32 @@ class TestStartupCacheFastPaths:
         assert "vidstd vid-ref" in all_src
         assert "imgstd_project.core" in all_src
 
+    def test_implausible_fullframe_and_space_object_filtering(self):
+        from imgstd_project.core.extractor import _is_plausible_detection
+        from imgstd_project.core.video_tracker import TemporalObjectTracker
+
+        # Giant compact/background false positives rejected; real normal-scale detections kept
+        assert _is_plausible_detection("0051", 0.77, 0.45, "coco_seg") is False  # giant glowing sun/planet -> orange
+        assert _is_plausible_detection("0006", 0.97, 0.55, "coco_seg") is False  # full-frame hull/wall -> bus
+        assert _is_plausible_detection("0051", 0.08, 0.45, "coco_seg") is True
+        assert _is_plausible_detection("0006", 0.35, 0.55, "coco_seg") is True
+
+        # Tracker skips terrestrial food/vehicles inside outer space scenes while keeping spacecraft
+        tracker = TemporalObjectTracker(fps=25.0)
+        tracker.start_new_scene(0, context="Scene cut 001")
+        tracker.register_keyframe(
+            frame_idx=0,
+            regions=[
+                {"class_id": "0051", "class_name": "Orange", "kind": "OBJ", "conf": 0.42, "coverage_pct": 60.0, "bbox": (372, 0, 1512, 1056)},
+                {"class_id": "0899", "class_name": "Spacecraft", "kind": "OBJ", "conf": 0.65, "coverage_pct": 18.0, "bbox": (200, 100, 400, 300)},
+            ],
+            texts=[],
+            scene_summary="Scene set in outer space with planet or stars.",
+        )
+        names = [t.class_name for t in tracker.tracks]
+        assert "Orange" not in names
+        assert "Spacecraft" in names
+
     def test_event_calibration_and_vlm_resize_helper(self):
         from imgstd_project.core.vlm_captioner import SmolVLM2Captioner
         from imgstd_project.core.embedding import RegionEmbeddingGenerator

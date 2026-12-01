@@ -334,9 +334,10 @@ def create_ort_session(model_path: str, sess_options: Any = None):
     """Creates an ONNXRuntime InferenceSession preferring GPU when available with safe CPU fallback."""
     import onnxruntime as ort
     providers = get_ort_providers()
-    kwargs: Dict[str, Any] = {"providers": providers}
-    if sess_options is not None:
-        kwargs["sess_options"] = sess_options
+    if sess_options is None:
+        sess_options = ort.SessionOptions()
+        sess_options.log_severity_level = 3
+    kwargs: Dict[str, Any] = {"providers": providers, "sess_options": sess_options}
     try:
         return ort.InferenceSession(model_path, **kwargs)
     except Exception:

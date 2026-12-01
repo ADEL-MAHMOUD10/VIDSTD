@@ -292,6 +292,12 @@ class TemporalObjectTracker:
                 self._next_txt_id += 1
 
         # 2. Update object and structural tracks
+        is_space_scene = bool(scene_summary and "outer space" in scene_summary.lower())
+        terrestrial_space_conflicts = frozenset({
+            "0002", "0003", "0004", "0006", "0007", "0008", "0009",
+            "0016", "0017", "0018", "0019", "0020", "0021", "0022", "0023", "0024", "0025",
+            "0048", "0049", "0050", "0051", "0052", "0053", "0054", "0055", "0056", "0082",
+        })
         for r in regions:
             kind = getattr(r, "kind", "OBJ") if hasattr(r, "kind") else r.get("kind", "OBJ")
             if kind == "BG":
@@ -323,6 +329,11 @@ class TemporalObjectTracker:
                 cov_val = float(r["coverage_pct"])
             else:
                 cov_val = 0.0
+
+            if (cov_val >= 86.0 and conf < 0.80) or (
+                is_space_scene and cls_id in terrestrial_space_conflicts and (conf < 0.80 or cov_val >= 45.0)
+            ):
+                continue
             for trk in self.tracks:
                 if trk.closed or trk.class_id != cls_id or trk.class_name != cls_name:
                     continue

@@ -271,6 +271,24 @@ def _has_optional_vision_deps() -> bool:
     )
 
 
+_COMPACT_ITEM_CLS_IDS = frozenset({
+    "0031", "0034", "0041", "0042", "0043", "0044", "0045", "0046", "0047",
+    "0048", "0049", "0050", "0051", "0052", "0053", "0054", "0055", "0056",
+    "0065", "0066", "0067", "0068", "0075", "0077", "0082",
+})
+
+
+def _is_plausible_detection(cls_id: str, area_ratio: float, conf: float, source: str) -> bool:
+    """Rejects macro/planet/wall hallucinations where compact or foreground objects span most of the canvas."""
+    if source == "open_vocab" and cls_id.startswith(("02", "09")):
+        return True
+    if cls_id in _COMPACT_ITEM_CLS_IDS and area_ratio > 0.50 and conf < 0.80:
+        return False
+    if area_ratio >= 0.86 and conf < 0.80:
+        return False
+    return True
+
+
 def _resolve_weight_path(weights_path: str) -> Optional[str]:
     """Resolves a model weight file across explicit paths, weights root, and package root."""
     import os
@@ -1560,6 +1578,16 @@ class YoloWorldSemanticExtractor(BaseSemanticExtractor):
                     "cls_name": v_info[1], "category": v_info[2],
                     "conf": float(c_score), "source": "custom_world"
                 })
+
+        candidates = [
+            cand for cand in candidates
+            if _is_plausible_detection(
+                str(cand.get("cls_id", "")),
+                float(cand.get("area", 0)) / float(max(1, total_pixels)),
+                float(cand.get("conf", 1.0)),
+                str(cand.get("source", "")),
+            )
+        ]
 
         if candidates:
             # Layer back-to-front (largest area first, smaller foreground objects painted on top)

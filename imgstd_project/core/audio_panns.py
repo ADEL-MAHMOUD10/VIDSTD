@@ -496,6 +496,7 @@ class PANNsAudioAnalyzer:
         sess_opts = ort.SessionOptions()
         sess_opts.inter_op_num_threads = 1
         sess_opts.intra_op_num_threads = min(8, os.cpu_count() or 4)
+        sess_opts.log_severity_level = 3
         self.session = create_ort_session(onnx_path, sess_options=sess_opts)
         self.input_name = self.session.get_inputs()[0].name
         self._label_to_group: Dict[str, str] = {}
