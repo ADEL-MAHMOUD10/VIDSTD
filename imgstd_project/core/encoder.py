@@ -109,7 +109,6 @@ class IMGSTDEncoder:
         c = image.shape[2] if len(image.shape) > 2 else 1
 
         original_size = int(image.nbytes)
-        original_sha256 = IntegrityVerifier.compute_sha256(image) if include_residuals else "SEMANTIC_REF"
 
         # 2. Extract semantic regions, label map, and text layer
         t_sem_start = time.perf_counter()
@@ -122,41 +121,61 @@ class IMGSTDEncoder:
         t_sem_ms = (time.perf_counter() - t_sem_start) * 1000.0
 
         if include_residuals:
-            # 3. Build base canvas via vectorized LUT lookup
-            base_canvas = color_lut[label_map]
-
-            # 4. Compute residual (uint8 wrap-around)
-            residual = image - base_canvas
-
-            # 5. YCoCg-R decorrelation on residual (3-channel only, fully vectorized in uint8)
-            t_res_start = time.perf_counter()
-            if c == 3:
-                G = residual[:, :, 1]
-                Co = residual[:, :, 0] - G
-                Cg = residual[:, :, 2] - G
-                decorated = np.empty_like(residual)
-                decorated[:, :, 0] = G
-                decorated[:, :, 1] = Co
-                decorated[:, :, 2] = Cg
+            from imgstd_project.core._rust_bridge import RUST_ACCEL
+            if RUST_ACCEL is not None:
+                t_res_start = time.perf_counter()
+                label_map_b85, res_b85, sha_override = RUST_ACCEL.encode_v02_payloads_rs(
+                    np.ascontiguousarray(image, dtype=np.uint8),
+                    np.ascontiguousarray(label_map, dtype=np.uint8),
+                    np.ascontiguousarray(color_lut, dtype=np.uint8),
+                    1,
+                )
+                t_res_ms = (time.perf_counter() - t_res_start) * 1000.0
             else:
-                decorated = residual.copy()
+                sha_override = None
+                # 3. Build base canvas via vectorized LUT lookup
+                base_canvas = color_lut[label_map]
 
-            # 6. Horizontal delta filter (in uint8)
-            delta = decorated.copy()
-            delta[:, 1:, :] -= decorated[:, :-1, :]
+                # 4. Compute residual (uint8 wrap-around)
+                residual = image - base_canvas
 
-            # 7. Compress residual delta with multi-threaded zstd
-            compressed_res = self._cctx.compress(delta.tobytes())
-            res_b85 = b85encode(compressed_res)
-            t_res_ms = (time.perf_counter() - t_res_start) * 1000.0
+                # 5. YCoCg-R decorrelation on residual (3-channel only, fully vectorized in uint8)
+                t_res_start = time.perf_counter()
+                if c == 3:
+                    G = residual[:, :, 1]
+                    Co = residual[:, :, 0] - G
+                    Cg = residual[:, :, 2] - G
+                    decorated = np.empty_like(residual)
+                    decorated[:, :, 0] = G
+                    decorated[:, :, 1] = Co
+                    decorated[:, :, 2] = Cg
+                else:
+                    decorated = residual.copy()
 
-            # 8. Serialize label_map: uint8 H×W → zstd → base85
-            label_map_bytes = self._cctx.compress(label_map.tobytes())
-            label_map_b85 = b85encode(label_map_bytes)
+                # 6. Horizontal delta filter (in uint8)
+                delta = decorated.copy()
+                delta[:, 1:, :] -= decorated[:, :-1, :]
+
+                # 7. Compress residual delta with multi-threaded zstd
+                compressed_res = self._cctx.compress(delta.tobytes())
+                res_b85 = b85encode(compressed_res)
+                t_res_ms = (time.perf_counter() - t_res_start) * 1000.0
+
+                # 8. Serialize label_map: uint8 H×W → zstd → base85
+                label_map_bytes = self._cctx.compress(label_map.tobytes())
+                label_map_b85 = b85encode(label_map_bytes)
         else:
+            sha_override = None
             res_b85 = ""
             label_map_b85 = ""
             t_res_ms = 0.0
+
+        if sha_override is not None:
+            original_sha256 = sha_override
+        elif include_residuals:
+            original_sha256 = IntegrityVerifier.compute_sha256(image)
+        else:
+            original_sha256 = "SEMANTIC_REF"
 
         # 8b. Keyframe Micro-VLM / MobileCLIP2 Scene & Region Captioning (V04)
         scene_desc = ""

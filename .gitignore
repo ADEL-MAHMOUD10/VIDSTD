@@ -40,3 +40,10 @@ docs/
 Thumbs.db
 .vscode/
 .idea/
+
+# Rust build artifacts & native Python extensions
+rust/target/
+*.pyd
+*.so
+*.dylib
+

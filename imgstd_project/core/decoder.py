@@ -114,6 +114,10 @@ class IMGSTDDecoder:
         c = int(hdr_map["C"])
         _validate_dimensions(w, h, c)
         expected_sha = hdr_map["SHA256"]
+        if expected_sha == "SEMANTIC_REF":
+            raise ValueError(
+                "Cannot decode pixels from a SEMANTIC_REF IMGSTD stream (no lossless residuals stored; use inspect_imgstd)."
+            )
 
         # 2. Extract [SEM] block
         sem_block = self._extract_block(stream, hdr_map, "SEM", "[SEM]", "[/SEM]")
@@ -147,54 +151,75 @@ class IMGSTDDecoder:
         if label_map_b85 is None:
             raise ValueError("Malformed V02+ stream: missing LABEL_MAP_Z85 in [SEM].")
 
-        # Decompress label map with exact bounded output ceiling
-        expected_label_bytes = h * w
-        label_map_bytes = self._dctx.decompress(b85decode(label_map_b85), max_output_size=expected_label_bytes)
-        if len(label_map_bytes) != expected_label_bytes:
-            raise ValueError(f"Corrupted LABEL_MAP payload: expected {expected_label_bytes} bytes, got {len(label_map_bytes)}.")
-        label_map = np.frombuffer(label_map_bytes, dtype=np.uint8).reshape(h, w)
-
-        # Build base canvas via LUT
-        base_canvas = color_lut[label_map]  # (H, W, c)
-        t_base_ms = (time.perf_counter() - t_base_start) * 1000.0
-
-        # 4. Extract and decompress [RES] with exact bounded output ceiling
-        t_res_start = time.perf_counter()
         res_block = self._extract_block(stream, hdr_map, "RES", "[RES]", "[/RES]")
         res_content = res_block.replace("[RES]", "").replace("[/RES]", "").strip()
-        compressed_bytes = b85decode(res_content)
-        expected_res_bytes = h * w * c
-        delta_raw = self._dctx.decompress(compressed_bytes, max_output_size=expected_res_bytes)
-        if len(delta_raw) != expected_res_bytes:
-            raise ValueError(f"Corrupted [RES] payload: expected {expected_res_bytes} bytes, got {len(delta_raw)}.")
-        delta = np.frombuffer(delta_raw, dtype=np.uint8).reshape(h, w, c)
-        t_res_ms = (time.perf_counter() - t_res_start) * 1000.0
 
-        # 5. Reverse horizontal delta (ultra-fast in-place uint8 accumulator)
-        pred = np.add.accumulate(delta, axis=1, dtype=np.uint8)
-
-        # 6. Reverse YCoCg-R (3-channel only, fully vectorized in uint8)
-        if c == 3:
-            G = pred[:, :, 0]
-            Co = pred[:, :, 1]
-            Cg = pred[:, :, 2]
-            residual = np.empty_like(pred)
-            residual[:, :, 0] = G + Co
-            residual[:, :, 1] = G
-            residual[:, :, 2] = G + Cg
-        else:
-            residual = pred
-
-        # 7. Reconstruct image
-        reconstructed = base_canvas + residual  # uint8 wrap
-
-        # 8. Cryptographic verification
-        recon_sha = IntegrityVerifier.compute_sha256(reconstructed)
-        sha_match = (recon_sha == expected_sha)
-        if verify_sha and not sha_match:
-            raise IntegrityError(
-                f"V02 integrity failed! Expected SHA: {expected_sha}, Reconstructed SHA: {recon_sha}"
+        from imgstd_project.core._rust_bridge import RUST_ACCEL
+        if RUST_ACCEL is not None:
+            encoding_tag = "ZSTD+YCOCG_HDELTA+BASE85" if "YCOCG_HDELTA" in hdr_map.get("PRED", "YCOCG_HDELTA") else "ZSTD+BASE85"
+            reconstructed, recon_sha = RUST_ACCEL.decode_v02_reconstruct_rs(
+                label_map_b85,
+                res_content,
+                np.ascontiguousarray(color_lut, dtype=np.uint8),
+                w,
+                h,
+                c,
+                encoding_tag,
             )
+            t_base_ms = 0.0
+            t_res_ms = (time.perf_counter() - t_base_start) * 1000.0
+            sha_match = (recon_sha == expected_sha)
+            if verify_sha and not sha_match:
+                raise IntegrityError(
+                    f"V02 integrity failed! Expected SHA: {expected_sha}, Reconstructed SHA: {recon_sha}"
+                )
+        else:
+            # Decompress label map with exact bounded output ceiling
+            expected_label_bytes = h * w
+            label_map_bytes = self._dctx.decompress(b85decode(label_map_b85), max_output_size=expected_label_bytes)
+            if len(label_map_bytes) != expected_label_bytes:
+                raise ValueError(f"Corrupted LABEL_MAP payload: expected {expected_label_bytes} bytes, got {len(label_map_bytes)}.")
+            label_map = np.frombuffer(label_map_bytes, dtype=np.uint8).reshape(h, w)
+
+            # Build base canvas via LUT
+            base_canvas = color_lut[label_map]  # (H, W, c)
+            t_base_ms = (time.perf_counter() - t_base_start) * 1000.0
+
+            # 4. Extract and decompress [RES] with exact bounded output ceiling
+            t_res_start = time.perf_counter()
+            compressed_bytes = b85decode(res_content)
+            expected_res_bytes = h * w * c
+            delta_raw = self._dctx.decompress(compressed_bytes, max_output_size=expected_res_bytes)
+            if len(delta_raw) != expected_res_bytes:
+                raise ValueError(f"Corrupted [RES] payload: expected {expected_res_bytes} bytes, got {len(delta_raw)}.")
+            delta = np.frombuffer(delta_raw, dtype=np.uint8).reshape(h, w, c)
+            t_res_ms = (time.perf_counter() - t_res_start) * 1000.0
+
+            # 5. Reverse horizontal delta (ultra-fast in-place uint8 accumulator)
+            pred = np.add.accumulate(delta, axis=1, dtype=np.uint8)
+
+            # 6. Reverse YCoCg-R (3-channel only, fully vectorized in uint8)
+            if c == 3:
+                G = pred[:, :, 0]
+                Co = pred[:, :, 1]
+                Cg = pred[:, :, 2]
+                residual = np.empty_like(pred)
+                residual[:, :, 0] = G + Co
+                residual[:, :, 1] = G
+                residual[:, :, 2] = G + Cg
+            else:
+                residual = pred
+
+            # 7. Reconstruct image
+            reconstructed = base_canvas + residual  # uint8 wrap
+
+            # 8. Cryptographic verification
+            recon_sha = IntegrityVerifier.compute_sha256(reconstructed)
+            sha_match = (recon_sha == expected_sha)
+            if verify_sha and not sha_match:
+                raise IntegrityError(
+                    f"V02 integrity failed! Expected SHA: {expected_sha}, Reconstructed SHA: {recon_sha}"
+                )
 
         if stream.startswith("IMGSTD::V04"):
             protocol = "IMGSTD::V04"
@@ -235,6 +260,10 @@ class IMGSTDDecoder:
         c = int(hdr_map["C"])
         _validate_dimensions(w, h, c)
         expected_sha = hdr_map["SHA256"]
+        if expected_sha == "SEMANTIC_REF":
+            raise ValueError(
+                "Cannot decode pixels from a SEMANTIC_REF IMGSTD stream (no lossless residuals stored; use inspect_imgstd)."
+            )
 
         sem_block = self._extract_block(stream, hdr_map, "SEM", "[SEM]", "[/SEM]")
         res_block = self._extract_block(stream, hdr_map, "RES", "[RES]", "[/RES]")

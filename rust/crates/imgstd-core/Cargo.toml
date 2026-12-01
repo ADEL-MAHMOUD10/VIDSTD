@@ -1,0 +1,14 @@
+[package]
+name = "imgstd-core"
+version = "1.0.0"
+edition = "2021"
+license = "MIT"
+description = "Zero-copy Rust codec, O(1) container parser, and vision/video processing kernels for IMGSTD & VIDSTD"
+
+[dependencies]
+hex = "0.4"
+rayon = "1.10"
+rustfft = "6.2"
+serde = { version = "1.0", features = ["derive"] }
+sha2 = "0.10"
+zstd = "0.13"

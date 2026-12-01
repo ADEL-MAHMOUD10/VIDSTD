@@ -199,13 +199,35 @@ class OpenCVDNNYoloSeg:
         if len(indices) == 0:
             return []
 
-        proto_flat = proto.reshape(32, 160 * 160)
         scale_160 = 160 / imgsz
         my1 = int(round(dy * scale_160))
         my2 = int(round((dy + nh) * scale_160))
         mx1 = int(round(dx * scale_160))
         mx2 = int(round((dx + nw) * scale_160))
 
+        from imgstd_project.core._rust_bridge import RUST_ACCEL
+        if RUST_ACCEL is not None:
+            sel_idx = [int(idx) for idx in indices]
+            sel_coeffs = np.ascontiguousarray(coeffs[sel_idx], dtype=np.float32)
+            sel_proto = np.ascontiguousarray(proto, dtype=np.float32)
+            bx1 = np.clip((x1[sel_idx] * scale_160).astype(np.int32), 0, 160)
+            by1 = np.clip((y1[sel_idx] * scale_160).astype(np.int32), 0, 160)
+            bx2 = np.clip(((x1[sel_idx] + bw[sel_idx]) * scale_160).astype(np.int32), 0, 160)
+            by2 = np.clip(((y1[sel_idx] + bh[sel_idx]) * scale_160).astype(np.int32), 0, 160)
+            boxes_proto = np.ascontiguousarray(np.stack([bx1, by1, bx2, by2], axis=1), dtype=np.int32)
+            masks_u8 = RUST_ACCEL.decode_yolo_masks_rs(
+                sel_coeffs, sel_proto, boxes_proto, mx1, my1, mx2, my2, w_orig, h_orig
+            )
+            results = []
+            for k_i, orig_idx in enumerate(sel_idx):
+                results.append({
+                    "mask": masks_u8[k_i] > 0,
+                    "cls_idx": int(sel_classes[orig_idx]),
+                    "conf": float(sel_scores[orig_idx]),
+                })
+            return results
+
+        proto_flat = proto.reshape(32, 160 * 160)
         results = []
         for idx in indices:
             i = int(idx)

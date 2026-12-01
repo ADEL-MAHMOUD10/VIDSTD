@@ -1,0 +1,13 @@
+[build-system]
+requires = ["maturin>=1.4,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "imgstd-rs"
+version = "1.0.0"
+description = "Native Rust acceleration module (_imgstd_rs) for IMGSTD and VIDSTD"
+requires-python = ">=3.9"
+
+[tool.maturin]
+bindings = "pyo3"
+module-name = "_imgstd_rs"

@@ -4,12 +4,13 @@ Encodes temporal delta frames between consecutive images for efficient video enc
 Bit-exact: decode_delta_frame(encode_delta_frame(prev, curr)[0], prev)[0] == curr.
 """
 
-import base64
 import time
 from typing import Tuple, Dict, Any
 
 import numpy as np
 import zstandard as zstd
+
+from .fast_b85 import b85encode, b85decode
 
 
 # 16x16 macro-block size for block-based delta detection
@@ -77,7 +78,7 @@ def encode_delta_frame(
     # Compress + base85-encode
     cctx = zstd.ZstdCompressor(level=compression_level)
     compressed = cctx.compress(payload)
-    b85_str = base64.b85encode(compressed).decode("ascii")
+    b85_str = b85encode(compressed)
 
     # Stream: "VIDSTD_DELTA\nH:h\nW:w\nC:c\nBY:blocks_y\nBX:blocks_x\n<data>"
     stream = (
@@ -130,7 +131,8 @@ def decode_delta_frame(
 
     # Decompress payload
     dctx = zstd.ZstdDecompressor()
-    payload = dctx.decompress(base64.b85decode(data_b85.encode("ascii")))
+    max_delta_bytes = blocks_y * blocks_x * (1 + BLOCK_SIZE * BLOCK_SIZE * c) + 4096
+    payload = dctx.decompress(b85decode(data_b85), max_output_size=max_delta_bytes)
 
     # Split into changed_flags and block data
     flags_bytes = payload[:total_blocks]

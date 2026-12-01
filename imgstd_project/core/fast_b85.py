@@ -23,7 +23,12 @@ _P2 = 7225      # 85^2
 _P1 = 85        # 85^1
 
 
+from imgstd_project.core._rust_bridge import RUST_ACCEL
+
+
 def b85encode(raw: bytes) -> str:
+    if RUST_ACCEL is not None:
+        return RUST_ACCEL.b85encode_rs(raw)
     """
     Vectorized Base85 encoder.
     Falls back to base64.b85encode for tiny payloads (< 64 bytes) to avoid array setup overhead.
@@ -52,6 +57,8 @@ def b85encode(raw: bytes) -> str:
 
 
 def b85decode(s: str) -> bytes:
+    if RUST_ACCEL is not None:
+        return RUST_ACCEL.b85decode_rs(s)
     """
     Vectorized Base85 decoder.
     Falls back to base64.b85decode for tiny payloads (< 64 chars) to avoid array setup overhead.
