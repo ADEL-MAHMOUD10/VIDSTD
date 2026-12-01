@@ -1,0 +1,41 @@
+{
+  "archive": "vidstd-onnx-weights-bundle.zip",
+  "archive_sha256": "81b347ce7152b352bfb7583dd8f430be0dff8bfc1c46e5b4a46646c90c6bb674",
+  "archive_size_bytes": 154162553,
+  "files": {
+    "MobileCLIP2-S0/prompt_bank_v1.npz": {
+      "sha256": "57eb125c7e803113f9d7a929520911e55a9f4f8660c719a0debf2058ee21499d",
+      "size_bytes": 174623
+    },
+    "MobileCLIP2-S0/visual_meta.json": {
+      "sha256": "1ad3fa97aaa22727d69d7513ae9a44423e22f6fecb619975d1877608d8965206",
+      "size_bytes": 116
+    },
+    "MobileCLIP2-S0/visual_model.onnx": {
+      "sha256": "ad2785e6f465d9bc9c8af906c6ac996d4ff16071c95e767dec7355c66bf83c14",
+      "size_bytes": 45769222
+    },
+    "panns_mobilenetv2/class_labels_indices.csv": {
+      "sha256": "cdd1049833c4b86127c2773ac0d14a2754b6a6d0d1798002ed5c66e699708429",
+      "size_bytes": 14675
+    },
+    "panns_mobilenetv2/panns_mobilenetv2.onnx": {
+      "sha256": "8daddc7f3830ea40a9d170307624cb1e12886859762eea237f8dd99d57153bba",
+      "size_bytes": 16286149
+    },
+    "yolo11n-seg.onnx": {
+      "sha256": "0bc32bc92e985b881141ef9bd2216e2a746f70519d0d24da9fc85decc4428cf4",
+      "size_bytes": 11763717
+    },
+    "yolov8s-worldv2_hybrid_8579e310794b1e04.onnx": {
+      "sha256": "4f61b85c91ec9496153f5ca65139fdc48bed265ab97a3561918b923b1b7094a5",
+      "size_bytes": 51245941
+    },
+    "yolov8s-worldv2_hybrid_8600d0e9604a6081.onnx": {
+      "sha256": "0b549fa2f25ac51a738f55ae2a7d9a663a886563ea90fb07693cb7f3a00c1be6",
+      "size_bytes": 51274842
+    }
+  },
+  "release_tag": "v1.0.0",
+  "schema": "imgstd-onnx-manifest-v1"
+}

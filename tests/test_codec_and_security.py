@@ -274,9 +274,10 @@ class TestStartupCacheFastPaths:
         from imgstd_project.core.extractor import YoloWorldSemanticExtractor
 
         sig = hashlib.sha256("\n".join(YoloWorldSemanticExtractor.HYBRID_OPEN_CLASSES).encode("utf-8")).hexdigest()[:16]
+        yolo_onnx = os.path.join(get_weights_root(), "yolo11n-seg.onnx")
         mc_onnx = os.path.join(get_weights_root(), "MobileCLIP2-S0", "visual_model.onnx")
         world_onnx = os.path.join(get_weights_root(), f"yolov8s-worldv2_hybrid_{sig}.onnx")
-        if not (os.path.exists(mc_onnx) and os.path.exists(world_onnx)):
+        if not (os.path.exists(yolo_onnx) and os.path.exists(mc_onnx) and os.path.exists(world_onnx)):
             pytest.skip("Local ONNX caches not yet generated on this runner.")
 
         out_file = str(tmp_path / "ort_test.imgstd")
@@ -288,10 +289,69 @@ class TestStartupCacheFastPaths:
             "from imgstd_project.core.encoder import encode_image; "
             f"encode_image(r'{img_file}', output_path=r'{out_file}', enable_smolvlm2=False); "
             "assert 'torch' not in sys.modules, 'Unexpected PyTorch import in ONNX path!'; "
+            "assert 'ultralytics' not in sys.modules, 'Unexpected Ultralytics import in ONNX path!'; "
             "assert 'open_clip' not in sys.modules"
         )
         res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
         assert res.returncode == 0, res.stderr
+
+    def test_custom_classes_without_pytorch_raises_clear_error(self, monkeypatch):
+        from imgstd_project.core import extractor as ext_mod
+        from imgstd_project.core.extractor import YoloWorldSemanticExtractor
+
+        monkeypatch.setattr(ext_mod, "_has_optional_vision_deps", lambda: False)
+        yw = YoloWorldSemanticExtractor(custom_classes=["uncached_custom_token_999"], use_ocr=False)
+        img = np.zeros((64, 64, 3), dtype=np.uint8)
+
+        with pytest.raises(RuntimeError, match="pip install -e '\\.\\[vision\\]'"):
+            yw.extract(img)
+        with pytest.raises(RuntimeError, match="pip install -e '\\.\\[vision\\]'"):
+            yw.set_classes(["another_uncached_token_888"])
+
+    def test_onnx_bundle_sha256_verification_accepts_valid_and_rejects_tampered(self, tmp_path):
+        import hashlib
+        import json
+        import zipfile
+        from imgstd_project.core.config import install_verified_onnx_bundle
+
+        onnx_bytes = b"ONNX_FAKE_HEADER_VERIFIED_BYTES"
+        npz_bytes = b"NPZ_FAKE_PROMPT_BANK"
+        manifest = {
+            "schema": "imgstd-onnx-manifest-v1",
+            "files": {
+                "yolo11n-seg.onnx": {
+                    "sha256": hashlib.sha256(onnx_bytes).hexdigest(),
+                    "size_bytes": len(onnx_bytes),
+                },
+                "MobileCLIP2-S0/prompt_bank_v1.npz": {
+                    "sha256": hashlib.sha256(npz_bytes).hexdigest(),
+                    "size_bytes": len(npz_bytes),
+                },
+            },
+        }
+
+        good_zip = tmp_path / "good_bundle.zip"
+        with zipfile.ZipFile(good_zip, "w") as zf:
+            zf.writestr("yolo11n-seg.onnx", onnx_bytes)
+            zf.writestr("MobileCLIP2-S0/prompt_bank_v1.npz", npz_bytes)
+            zf.writestr("onnx_manifest.json", json.dumps(manifest))
+
+        good_dest = tmp_path / "weights_ok"
+        res = install_verified_onnx_bundle(str(good_zip), weights_dir=str(good_dest), manifest=manifest, quiet=True)
+        assert res["verified"] is True
+        assert (good_dest / "yolo11n-seg.onnx").read_bytes() == onnx_bytes
+        assert (good_dest / "MobileCLIP2-S0" / "prompt_bank_v1.npz").read_bytes() == npz_bytes
+
+        # Tamper 1 byte and verify rejection + zero partial install
+        bad_zip = tmp_path / "tampered_bundle.zip"
+        with zipfile.ZipFile(bad_zip, "w") as zf:
+            zf.writestr("yolo11n-seg.onnx", b"ONNX_TAMPERED_HEADER_BYTES!!")
+            zf.writestr("MobileCLIP2-S0/prompt_bank_v1.npz", npz_bytes)
+
+        bad_dest = tmp_path / "weights_bad"
+        with pytest.raises(RuntimeError, match="SHA-256 checksum mismatch"):
+            install_verified_onnx_bundle(str(bad_zip), weights_dir=str(bad_dest), manifest=manifest, quiet=True)
+        assert not (bad_dest / "MobileCLIP2-S0" / "prompt_bank_v1.npz").exists()
 
     def test_event_calibration_and_vlm_resize_helper(self):
         from imgstd_project.core.vlm_captioner import SmolVLM2Captioner

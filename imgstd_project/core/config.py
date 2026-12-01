@@ -222,7 +222,13 @@ def is_model_downloaded_locally(model_id: str) -> bool:
 
     canon = MODEL_CATALOG[model_id]["open_clip_name"]
     for base in _unique_weight_bases():
-        if os.path.exists(os.path.join(base, canon, "open_clip_model.safetensors")):
+        c_dir = os.path.join(base, canon)
+        if os.path.exists(os.path.join(c_dir, "open_clip_model.safetensors")):
+            return True
+        if (
+            os.path.exists(os.path.join(c_dir, "visual_model.onnx"))
+            and os.path.exists(os.path.join(c_dir, "prompt_bank_v1.npz"))
+        ):
             return True
     hf_hub = os.path.join(os.path.expanduser("~"), ".cache", "huggingface", "hub")
     if os.path.isdir(hf_hub):
@@ -301,11 +307,173 @@ def download_model_weights(model_id: str, quiet: bool = False) -> Dict[str, Any]
     }
 
 
+ONNX_RELEASE_BUNDLE_URL = os.environ.get(
+    "IMGSTD_ONNX_RELEASE_URL",
+    "https://github.com/ADEL-MAHMOUD10/VIDSTD/releases/latest/download/vidstd-onnx-weights-bundle.zip",
+)
+
+
+def _compute_file_sha256(file_path: str) -> str:
+    import hashlib
+    h = hashlib.sha256()
+    with open(file_path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def load_pinned_onnx_manifest(manifest_path: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    """Loads the repo-shipped SHA-256 ONNX release manifest if present."""
+    target = manifest_path or os.path.join(
+        os.path.dirname(os.path.dirname(__file__)), "spec", "onnx_manifest.json"
+    )
+    if target and os.path.isfile(target):
+        with open(target, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if isinstance(data, dict) and isinstance(data.get("files"), dict):
+            return data
+    return None
+
+
+def install_verified_onnx_bundle(
+    archive_path: str,
+    weights_dir: Optional[str] = None,
+    manifest: Optional[Dict[str, Any]] = None,
+    quiet: bool = False,
+) -> Dict[str, Any]:
+    """
+    Safely extracts a Pure-ONNX release zip into a temporary staging directory, verifies
+    the archive digest (when specified) and every `.onnx` / `.npz` / `.csv` / `.json` file
+    against expected SHA-256 checksums, rejects any tampered or mismatched file, and commits
+    verified files into `weights_dir` only after 100% validation succeeds.
+    """
+    import shutil
+    import tempfile
+    import zipfile
+
+    target_weights = os.path.abspath(weights_dir or get_weights_root())
+    os.makedirs(target_weights, exist_ok=True)
+    expected_manifest = manifest if manifest is not None else load_pinned_onnx_manifest()
+
+    if expected_manifest and expected_manifest.get("archive_sha256"):
+        actual_arch = _compute_file_sha256(archive_path)
+        exp_arch = str(expected_manifest["archive_sha256"]).lower()
+        if actual_arch.lower() != exp_arch:
+            raise RuntimeError(
+                f"SHA-256 verification failed for ONNX release bundle '{os.path.basename(archive_path)}': "
+                f"expected {exp_arch}, got {actual_arch}"
+            )
+
+    stage_dir = tempfile.mkdtemp(prefix="onnx_stage_", dir=target_weights)
+    verified_files: List[str] = []
+    try:
+        with zipfile.ZipFile(archive_path, "r") as zf:
+            if expected_manifest is None:
+                if "onnx_manifest.json" not in zf.namelist():
+                    raise RuntimeError("ONNX release bundle is missing 'onnx_manifest.json' for SHA-256 verification.")
+                expected_manifest = json.loads(zf.read("onnx_manifest.json").decode("utf-8"))
+
+            files_map = expected_manifest.get("files") if isinstance(expected_manifest, dict) else None
+            if not isinstance(files_map, dict) or not files_map:
+                raise RuntimeError("ONNX manifest contains no verified file entries.")
+
+            norm_expected = {k.replace("\\", "/").lstrip("./"): v for k, v in files_map.items()}
+            archive_entries: Dict[str, zipfile.ZipInfo] = {}
+
+            for info in zf.infolist():
+                if info.is_dir():
+                    continue
+                norm_name = info.filename.replace("\\", "/").lstrip("./")
+                if norm_name == "onnx_manifest.json":
+                    continue
+                dest = os.path.abspath(os.path.join(stage_dir, norm_name))
+                if os.path.commonpath([stage_dir, dest]) != stage_dir:
+                    raise RuntimeError(f"Blocked unsafe zip path traversal entry: '{info.filename}'")
+                archive_entries[norm_name] = info
+
+            for rel_key, meta in norm_expected.items():
+                if rel_key not in archive_entries:
+                    raise RuntimeError(f"ONNX release bundle is missing manifest-required file: '{rel_key}'")
+                info = archive_entries[rel_key]
+                dest = os.path.abspath(os.path.join(stage_dir, rel_key))
+                os.makedirs(os.path.dirname(dest), exist_ok=True)
+                with zf.open(info, "r") as src, open(dest, "wb") as dst:
+                    shutil.copyfileobj(src, dst)
+
+                expected_sha = str(meta.get("sha256", "")).lower()
+                if len(expected_sha) != 64:
+                    raise RuntimeError(f"Invalid SHA-256 entry in manifest for '{rel_key}'.")
+                actual_sha = _compute_file_sha256(dest).lower()
+                if actual_sha != expected_sha:
+                    raise RuntimeError(
+                        f"SHA-256 checksum mismatch for '{rel_key}': expected {expected_sha}, got {actual_sha}"
+                    )
+                verified_files.append(rel_key)
+
+            # Reject unexpected executable/weight payloads inside bundle not covered by manifest
+            extra_weights = [
+                n for n in archive_entries
+                if n not in norm_expected and n.lower().endswith((".onnx", ".npz", ".pt", ".pth", ".safetensors"))
+            ]
+            if extra_weights:
+                raise RuntimeError(f"Unverified weight files in ONNX bundle: {extra_weights}")
+
+        for rel_key in verified_files:
+            src_f = os.path.join(stage_dir, rel_key)
+            dst_f = os.path.join(target_weights, rel_key)
+            os.makedirs(os.path.dirname(dst_f), exist_ok=True)
+            os.replace(src_f, dst_f)
+
+        if not quiet:
+            print(f"[+] Verified SHA-256 & installed {len(verified_files)} ONNX assets into {target_weights}")
+        return {"verified": True, "files": verified_files, "weights_dir": target_weights}
+    finally:
+        shutil.rmtree(stage_dir, ignore_errors=True)
+
+
+def download_onnx_release_bundle(
+    weights_dir: Optional[str] = None,
+    release_url: Optional[str] = None,
+    manifest: Optional[Dict[str, Any]] = None,
+    quiet: bool = False,
+    timeout_sec: int = 120,
+) -> Dict[str, Any]:
+    """Downloads the Pure-ONNX weights bundle from GitHub Release and verifies every file's SHA-256."""
+    import tempfile
+    import urllib.request
+
+    target_weights = os.path.abspath(weights_dir or get_weights_root())
+    os.makedirs(target_weights, exist_ok=True)
+    url = release_url or os.environ.get("IMGSTD_ONNX_RELEASE_URL", ONNX_RELEASE_BUNDLE_URL)
+
+    fd, tmp_zip = tempfile.mkstemp(prefix="vidstd_onnx_", suffix=".zip", dir=target_weights)
+    os.close(fd)
+    try:
+        if not quiet:
+            print(f"[*] Downloading verified Pure-ONNX release bundle from {url}...")
+        req = urllib.request.Request(url, headers={"User-Agent": "vidstd-setup/1.0"})
+        with urllib.request.urlopen(req, timeout=timeout_sec) as resp, open(tmp_zip, "wb") as out_f:
+            while True:
+                chunk = resp.read(1024 * 1024)
+                if not chunk:
+                    break
+                out_f.write(chunk)
+        return install_verified_onnx_bundle(tmp_zip, weights_dir=target_weights, manifest=manifest, quiet=quiet)
+    finally:
+        if os.path.exists(tmp_zip):
+            try:
+                os.remove(tmp_zip)
+            except OSError:
+                pass
+
+
 def download_base_vision_models(quiet: bool = False) -> Dict[str, Any]:
     """
     Ensures core object/segmentation/OCR models (YOLO11n-seg, YOLO-World, RapidOCR)
-    are downloaded into the active weights directory for offline-ready runs.
+    are present in the active weights directory. Prefers cached Pure-ONNX weights or
+    a SHA-256-verified GitHub Release ONNX bundle before falling back to local `.pt` export.
     """
+    import hashlib
     import time
     t0 = time.perf_counter()
     results: Dict[str, Any] = {}
@@ -314,6 +482,8 @@ def download_base_vision_models(quiet: bool = False) -> Dict[str, Any]:
         print(f"[*] Initializing core vision models in: {w_root}")
 
     from .extractor import (
+        _STRUCTURAL_WORLD_CLASSES,
+        _has_optional_vision_deps,
         get_yolo_model,
         get_hybrid_yolo_world_ort,
         get_yolo_world_model,
@@ -322,10 +492,30 @@ def download_base_vision_models(quiet: bool = False) -> Dict[str, Any]:
     )
     from .ocr import get_ocr_engine
 
+    hybrid_sig = hashlib.sha256("\n".join(YoloWorldSemanticExtractor.HYBRID_OPEN_CLASSES).encode("utf-8")).hexdigest()[:16]
+    yolo_onnx = os.path.join(w_root, "yolo11n-seg.onnx")
+    world_onnx = os.path.join(w_root, f"yolov8s-worldv2_hybrid_{hybrid_sig}.onnx")
+
+    if not (os.path.exists(yolo_onnx) and os.path.exists(world_onnx)):
+        release_url = os.environ.get("IMGSTD_ONNX_RELEASE_URL", ONNX_RELEASE_BUNDLE_URL)
+        if release_url:
+            try:
+                bundle_res = download_onnx_release_bundle(weights_dir=w_root, release_url=release_url, quiet=quiet)
+                results["onnx_bundle_sha256"] = f"verified ({len(bundle_res['files'])} files)"
+            except Exception as exc:
+                if "SHA-256" in str(exc) or "checksum" in str(exc).lower() or "traversal" in str(exc).lower() or "Unverified" in str(exc):
+                    raise
+                if not quiet:
+                    print(f"[!] Release ONNX bundle unavailable ({exc}); checking local export fallback.")
+                results["onnx_bundle_sha256"] = "skipped"
+
     yolo = get_yolo_model("yolo11n-seg.pt")
-    results["yolo11n-seg"] = "ready" if yolo is not None else "unavailable"
+    results["yolo11n-seg"] = "ready (onnx)" if os.path.exists(yolo_onnx) else ("ready" if yolo is not None else "unavailable")
     world_ort = get_hybrid_yolo_world_ort(YoloWorldSemanticExtractor.HYBRID_OPEN_CLASSES, "yolov8s-worldv2.pt")
     if world_ort is not None:
+        if _has_optional_vision_deps():
+            # Keep structural ONNX warmed too when export toolchain is present
+            get_hybrid_yolo_world_ort(_STRUCTURAL_WORLD_CLASSES, "yolov8s-worldv2.pt")
         results["yolov8s-worldv2"] = "ready (onnx)"
     else:
         world = get_yolo_world_model("yolov8s-worldv2.pt")

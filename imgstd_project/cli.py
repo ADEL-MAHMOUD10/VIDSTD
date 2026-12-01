@@ -419,6 +419,8 @@ def cmd_setup(args):
 
     print("\n[+] Setup complete! All required weights are ready locally:")
     print(f"    - Weights Folder:   {base_res['weights_root']}")
+    if base_res.get("onnx_bundle_sha256"):
+        print(f"    - ONNX Bundle:      {base_res['onnx_bundle_sha256']}")
     print(f"    - YOLO11n-seg:      {base_res['yolo11n-seg']}")
     print(f"    - YOLO-World v2:    {base_res['yolov8s-worldv2']}")
     print(f"    - RapidOCR:         {base_res['rapidocr']}")
