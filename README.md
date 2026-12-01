@@ -7,6 +7,7 @@
 **Semantic-Lossless 8-bit Media Index & Non-Vision AI Reference CLI / MCP Toolkit**
 
 [![CI](https://github.com/ADEL-MAHMOUD10/VIDSTD/actions/workflows/ci.yml/badge.svg)](https://github.com/ADEL-MAHMOUD10/VIDSTD/actions/workflows/ci.yml)
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/ADEL-MAHMOUD10/VIDSTD/blob/main/notebooks/VIDSTD_Google_Colab.ipynb)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 </div>
@@ -102,6 +103,19 @@ vidstd setup --model mobileclip2-s2 --smolvlm2
 ```
 
 Even without `vidstd setup`, weights are **automatically downloaded** when you select a model in settings or run your first encode command.
+
+### 3. Google Colab (One-Click Notebook, Zero-PyTorch)
+
+Open [`notebooks/VIDSTD_Google_Colab.ipynb`](notebooks/VIDSTD_Google_Colab.ipynb) directly via [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/ADEL-MAHMOUD10/VIDSTD/blob/main/notebooks/VIDSTD_Google_Colab.ipynb) or run in any Colab cell:
+
+```python
+!pip install -q --no-build-isolation "git+https://github.com/ADEL-MAHMOUD10/VIDSTD.git"
+!vidstd setup
+!vidstd vid-ref "your_video.mp4" -o "video_ref.vidstd"
+!vidstd vid-inspect "video_ref.vidstd" --llm
+```
+
+*(If a Colab T4/L4/A100 GPU is attached with `onnxruntime-gpu`, `vidstd` automatically selects `CUDAExecutionProvider` with safe `CPUExecutionProvider` fallback.)*
 
 ---
 

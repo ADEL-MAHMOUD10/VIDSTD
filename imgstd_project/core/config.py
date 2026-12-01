@@ -313,6 +313,39 @@ ONNX_RELEASE_BUNDLE_URL = os.environ.get(
 )
 
 
+def get_ort_providers() -> List[str]:
+    """
+    Returns preferred ONNXRuntime execution providers (`CUDAExecutionProvider` on GPU hosts
+    like Google Colab T4/A100 when `onnxruntime-gpu` is installed, falling back to CPU).
+    """
+    if os.environ.get("IMGSTD_ORT_CPU_ONLY", "").strip().lower() in ("1", "true", "yes"):
+        return ["CPUExecutionProvider"]
+    try:
+        import onnxruntime as ort
+        avail = set(ort.get_available_providers())
+        if "CUDAExecutionProvider" in avail:
+            return ["CUDAExecutionProvider", "CPUExecutionProvider"]
+    except Exception:
+        pass
+    return ["CPUExecutionProvider"]
+
+
+def create_ort_session(model_path: str, sess_options: Any = None):
+    """Creates an ONNXRuntime InferenceSession preferring GPU when available with safe CPU fallback."""
+    import onnxruntime as ort
+    providers = get_ort_providers()
+    kwargs: Dict[str, Any] = {"providers": providers}
+    if sess_options is not None:
+        kwargs["sess_options"] = sess_options
+    try:
+        return ort.InferenceSession(model_path, **kwargs)
+    except Exception:
+        if providers != ["CPUExecutionProvider"]:
+            kwargs["providers"] = ["CPUExecutionProvider"]
+            return ort.InferenceSession(model_path, **kwargs)
+        raise
+
+
 def _compute_file_sha256(file_path: str) -> str:
     import hashlib
     h = hashlib.sha256()

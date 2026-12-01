@@ -489,13 +489,14 @@ class PANNsAudioAnalyzer:
 
     def __init__(self, weights_dir: Optional[str] = None):
         import onnxruntime as ort
+        from .config import create_ort_session
 
         onnx_path, csv_path = ensure_panns_assets(weights_dir=weights_dir, quiet=False)
         self.labels = _load_audioset_labels(csv_path)
         sess_opts = ort.SessionOptions()
         sess_opts.inter_op_num_threads = 1
         sess_opts.intra_op_num_threads = min(8, os.cpu_count() or 4)
-        self.session = ort.InferenceSession(onnx_path, sess_options=sess_opts, providers=["CPUExecutionProvider"])
+        self.session = create_ort_session(onnx_path, sess_options=sess_opts)
         self.input_name = self.session.get_inputs()[0].name
         self._label_to_group: Dict[str, str] = {}
         for grp, names in _AUDIO_SEMANTIC_GROUPS.items():

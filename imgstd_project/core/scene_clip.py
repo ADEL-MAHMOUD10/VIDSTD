@@ -283,8 +283,8 @@ class MobileCLIPSceneAnalyzer:
         onnx_path = os.path.join(cache_dir, "visual_model.onnx")
         if os.path.exists(onnx_path):
             try:
-                import onnxruntime as ort
-                sess = ort.InferenceSession(onnx_path, providers=["CPUExecutionProvider"])
+                from .config import create_ort_session
+                sess = create_ort_session(onnx_path)
                 self._ort_session = sess
                 self._ort_input_name = sess.get_inputs()[0].name
                 return True

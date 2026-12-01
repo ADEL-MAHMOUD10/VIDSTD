@@ -353,6 +353,26 @@ class TestStartupCacheFastPaths:
             install_verified_onnx_bundle(str(bad_zip), weights_dir=str(bad_dest), manifest=manifest, quiet=True)
         assert not (bad_dest / "MobileCLIP2-S0" / "prompt_bank_v1.npz").exists()
 
+    def test_colab_notebook_and_ort_provider_selection(self, monkeypatch):
+        import json
+        from imgstd_project.core.config import get_ort_providers
+
+        # CPU override flag must always force CPUExecutionProvider
+        monkeypatch.setenv("IMGSTD_ORT_CPU_ONLY", "1")
+        assert get_ort_providers() == ["CPUExecutionProvider"]
+        monkeypatch.delenv("IMGSTD_ORT_CPU_ONLY", raising=False)
+        provs = get_ort_providers()
+        assert "CPUExecutionProvider" in provs
+
+        # Verify Colab notebook parses cleanly and uses valid CLI & module paths
+        nb_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), "notebooks", "VIDSTD_Google_Colab.ipynb")
+        nb = json.loads(open(nb_path, "r", encoding="utf-8").read())
+        assert nb["nbformat"] == 4 and len(nb["cells"]) >= 6
+        all_src = "\n".join("".join(c.get("source", [])) for c in nb["cells"])
+        assert "vidstd setup" in all_src
+        assert "vidstd vid-ref" in all_src
+        assert "imgstd_project.core" in all_src
+
     def test_event_calibration_and_vlm_resize_helper(self):
         from imgstd_project.core.vlm_captioner import SmolVLM2Captioner
         from imgstd_project.core.embedding import RegionEmbeddingGenerator

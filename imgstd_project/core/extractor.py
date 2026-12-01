@@ -126,8 +126,8 @@ class OpenCVDNNYoloSeg:
         self._ort_input_name = None
         self.net = None
         try:
-            import onnxruntime as ort
-            sess = ort.InferenceSession(onnx_path, providers=["CPUExecutionProvider"])
+            from .config import create_ort_session
+            sess = create_ort_session(onnx_path)
             self._ort_session = sess
             self._ort_input_name = sess.get_inputs()[0].name
         except Exception:
@@ -1019,8 +1019,8 @@ class ORTYoloWorld:
     """
 
     def __init__(self, onnx_path: str):
-        import onnxruntime as ort
-        self._sess = ort.InferenceSession(onnx_path, providers=["CPUExecutionProvider"])
+        from .config import create_ort_session
+        self._sess = create_ort_session(onnx_path)
         self._input_name = self._sess.get_inputs()[0].name
 
     def predict_boxes(
