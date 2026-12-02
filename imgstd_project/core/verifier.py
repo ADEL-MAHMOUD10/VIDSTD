@@ -9,7 +9,7 @@ import numpy as np
 
 
 class IntegrityVerifier:
-    """Mathematical and cryptographic verification suite for IMGSTD."""
+    """Mathematical bit-exact verification and SHA-256 checksum suite for IMGSTD."""
 
     @staticmethod
     def compute_sha256(data: Union[bytes, np.ndarray]) -> str:

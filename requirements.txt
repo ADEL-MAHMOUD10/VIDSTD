@@ -1,15 +1,8 @@
-# Core runtime (works without PyTorch for O(1) inspect, decode, OCR & ONNX inference; uses ffmpeg for audio/muxing)
-numpy>=1.26.0
-opencv-python-headless>=4.8.0
-zstandard>=0.22.0
-rapidocr-onnxruntime>=1.2.0
-onnxruntime>=1.18.0
-pillow>=10.0.0
-mcp>=1.0.0
-pydantic>=2.0.0
+# Full AI stack (includes Pure-ONNX core + optional [vision] & [neural] extras)
+# For minimal Zero-PyTorch Pure-ONNX installs, use: pip install -r requirements-core.txt
+-r requirements-core.txt
 
-# Optional AI vision stack (YOLO11n-seg / YOLO-World / MobileCLIP2)
-# Equivalent to: pip install -e ".[vision]"
+# Optional AI vision export/custom-vocab stack — equivalent to: pip install -e ".[vision]"
 torch>=2.2.0
 ultralytics>=8.0.0
 open_clip_torch>=2.24.0

@@ -11,7 +11,7 @@
 
 </div>
 
-`IMGSTD` & `VIDSTD` index 8-bit images and videos into self-describing UTF-8 **semantic containers** (`[HDR]`, `[SEM]`, `[TXT]`, `[TIMELINE_INDEX]`) readable by any text-only LLM in milliseconds via $\mathcal{O}(1)$ byte-offset seeking — while optionally storing a bit-exact `YCoCg-R + Delta + Zstd + Base85` residual (`MSE = 0.0`, SHA-256 verified) or emitting ultra-compact **Semantic Reference** files (`vid-ref`).
+`IMGSTD` & `VIDSTD` index 8-bit images and videos into self-describing UTF-8 **semantic containers** (`[HDR]`, `[SEM]`, `[TXT]`, `[TIMELINE_INDEX]`) readable by any text-only LLM in milliseconds via $\mathcal{O}(1)$ byte-offset seeking — while optionally storing a bit-exact `YCoCg-R + Delta + Zstd + Base85` residual (`MSE = 0.0`, embedded `SHA-256` corruption check) or emitting ultra-compact **Semantic Reference** files (`vid-ref`).
 
 ---
 
@@ -34,6 +34,7 @@
 - **Strict 8-Bit Bit-Exact Lossless Integrity (`MSE = 0.0`)**:
   - Validates 8-bit (`uint8`) RGB/Gray/RGBA inputs cleanly (explicitly rejects 16-bit/float inputs rather than truncating silently).
   - Decoder enforces strict dimension limits (`<= 16384x16384`, `<= 64 MP`), exact `zstd` `max_output_size` decompression ceilings, and `label_id` range validation.
+  - Note on integrity scope: embedded `SHA-256` and `CRC32` inside containers detect accidental storage/transfer corruption (against adversarial tampering, pin the expected `SHA-256` externally or verify downloads against `imgstd_project/spec/onnx_manifest.json`).
 - **Sandboxed MCP Server (`imgstd-mcp`)**:
   - All file read/write tools enforce canonical containment under `IMGSTD_SANDBOX_ROOT` (defaulting to the launch working directory), blocking `../` path traversal and arbitrary file reads.
   - `SmolVLM2` loads strictly with `trust_remote_code=False` and never imports unverified code from `os.getcwd()`.
@@ -201,7 +202,7 @@ Example MCP client config (`claude_desktop_config.json` / `.mcp.json`):
 ```
 
 Key MCP tools exposed:
-- `list_available_models`, `get_settings`, `update_settings` (with auto-download when switching models)
+- `list_available_models`, `get_settings`, `update_settings` (downloads disabled by default in MCP; pass `download_on_select=True` to opt in)
 - `encode_image_to_imgstd`, `inspect_imgstd_code`, `query_region_at_point`, `recolor_imgstd_region`, `decode_imgstd_to_image`
 - `encode_video_to_vidstd_tool`, `inspect_vidstd_timeline`, `query_vidstd_at_timestamp`, `extract_lossless_video_frame`, `get_vidstd_overview_tool`, `search_vidstd_timeline_tool`, `inspect_vidstd_timeframe_tool`
 
