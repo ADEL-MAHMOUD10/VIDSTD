@@ -1,22 +1,29 @@
 # دليل أوامر واستخدام مشروع IMGSTD / VIDSTD (v1.0)
 # IMGSTD & VIDSTD Complete Command Reference & Quickstart Guide
 
-أداة سطر أوامر عالمية (مثل `ffmpeg`) لتحويل الصور والفيديوهات إلى مراجع دلالية سريعة يفهمها أي نموذج AI غير بصري (`--llm` / `--json`) مع دعم الضغط البكسلي المتطابق 100% ($\text{MSE} = 0.0$).
+أداة سطر أوامر شاملة تعمل من أي مجلد في النظام لتحويل الصور والفيديوهات إلى مراجع دلالية سريعة يفهمها أي نموذج AI غير بصري (`--llm` / `--json`) مع تصنيف الصوت (`PANNs MobileNetV2 ONNX` + `ffmpeg`) ودعم الضغط البكسلي المتطابق 100% ($\text{MSE} = 0.0$).
 
 ---
 
-## 1. التثبيت كأداة عالمية في النظام (Setup & Installation)
+## 1. التثبيت والتشغيل من أي مسار في النظام (Pure-ONNX بدون PyTorch)
 
-لتثبيت التبعيات وتفعيل أمري `vidstd` و `imgstd` من أي مجلد في النظام:
+لتثبيت الحزمة الخفيفة (`Zero-PyTorch` و`Zero-PyAV`) وتفعيل أوامر `vidstd` و `imgstd` و `imgstd-mcp` مباشرة من الطرفية:
 ```bash
-pip install -r requirements.txt
-pip install -e . --no-build-isolation --no-deps
+# 1. التثبيت الأساسي الخفيف (ONNX + RapidOCR + ffmpeg):
+pip install -e . --no-build-isolation
+
+# 2. تنزيل أوزان Pure-ONNX الجاهزة والتحقق من بصمة SHA-256 لكل ملف:
+vidstd setup
 ```
-للتحقق من التثبيت من أي مكان:
+*(اختياري فقط لتصدير مفردات مخصصة أو تشغيل `SmolVLM2`: `pip install -r requirements.txt && pip install -e . --no-build-isolation --no-deps`.)*
+
+للتحقق من التثبيت من أي مجلد:
 ```bash
 vidstd --version
 vidstd --help
 ```
+
+*(لتجربة فورية في Google Colab بدون إعداد محلي: افتح [VIDSTD_Google_Colab.ipynb](../notebooks/VIDSTD_Google_Colab.ipynb).)*
 
 ---
 
@@ -35,6 +42,8 @@ vidstd vid-ref "video.mp4" --no-audio -o "video_ref.vidstd"
 ```bash
 vidstd vid-inspect "video_ref.vidstd" --llm
 vidstd vid-inspect "video_ref.vidstd" --json
+# أو عبر الأداة التنفيذية السريعة المكتوبة بـ Rust (بدون Python — متوفرة في Releases لـ Windows / Linux / macOS):
+vidstd-fast vid-inspect "video_ref.vidstd" --llm
 ```
 
 ### جـ) الضغط البكسلي الكامل بدون فقدان (`100% Bit-Exact`) والاسترجاع:
@@ -105,7 +114,7 @@ python imgstd_project/demo.py
 
 ---
 
-## 4. تشغيل سيرفر بروتوكول السياق للذكاء الاصطناعي (MCP Server)
+## 5. تشغيل سيرفر بروتوكول السياق للذكاء الاصطناعي (MCP Server)
 
 لتشغيل خادم MCP وربطه بنماذج الـ LLM أو تطبيقات Claude / Cursor / Windsurf / Antigravity:
 ```bash
@@ -125,7 +134,7 @@ python imgstd_project/server/mcp_server.py
 
 ---
 
-## 5. أمثلة برمجية داخل كود بايثون (Python API Examples)
+## 6. أمثلة برمجية داخل كود بايثون (Python API Examples)
 
 ### تشفير واسترجاع صورة برمجياً:
 ```python

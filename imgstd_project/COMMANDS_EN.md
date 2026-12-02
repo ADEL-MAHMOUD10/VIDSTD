@@ -4,13 +4,15 @@ Production-ready command-line codec & Non-Vision AI reference toolkit (`vidstd` 
 
 ---
 
-## 1. Setup & Global Installation
+## 1. Setup & System-Wide Installation (Pure-ONNX, Zero-PyTorch)
 
-Install dependencies and register the `vidstd`, `imgstd`, and `imgstd-mcp` commands system-wide:
+Install the lightweight core (`Zero-PyTorch` & `Zero-PyAV`) and register `vidstd`, `imgstd`, and `imgstd-mcp` system-wide:
 ```bash
-pip install -r requirements.txt
-pip install -e . --no-build-isolation --no-deps
+pip install -e . --no-build-isolation
+vidstd setup
 ```
+*(Optional heavy extras for custom YOLO-World vocabs or `SmolVLM2`: `pip install -r requirements.txt && pip install -e . --no-build-isolation --no-deps`.)*
+
 Verify from any directory:
 ```bash
 vidstd --version
@@ -97,7 +99,7 @@ python imgstd_project/demo.py
 
 ---
 
-## 4. Model Context Protocol (MCP) Server
+## 5. Model Context Protocol (MCP) Server
 
 Start the FastMCP server to integrate IMGSTD with any AI assistant or agent:
 ```bash
@@ -117,7 +119,7 @@ python imgstd_project/server/mcp_server.py
 
 ---
 
-## 5. Python API Code Snippets
+## 6. Python API Code Snippets
 
 ### Standard Roundtrip Pipeline:
 ```python

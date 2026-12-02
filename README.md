@@ -6,7 +6,6 @@
 
 **Semantic-Lossless 8-bit Media Index & Non-Vision AI Reference CLI / MCP Toolkit**
 
-[![CI](https://github.com/ADEL-MAHMOUD10/VIDSTD/actions/workflows/ci.yml/badge.svg)](https://github.com/ADEL-MAHMOUD10/VIDSTD/actions/workflows/ci.yml)
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/ADEL-MAHMOUD10/VIDSTD/blob/main/notebooks/VIDSTD_Google_Colab.ipynb)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
