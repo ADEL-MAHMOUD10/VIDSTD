@@ -4,6 +4,7 @@ Ultra-fast O(1) parser for [HDR], [SEM], and [TXT] layers enabling zero-vision A
 """
 
 import os
+import re
 import json
 import time
 from typing import Dict, Any, Optional, List
@@ -11,6 +12,23 @@ import numpy as np
 
 MAX_INSPECT_SEM_BYTES = 16 * 1024 * 1024
 MAX_INSPECT_TXT_BYTES = 4 * 1024 * 1024
+_UNESCAPE_MAP = {"|": "|", '"': '"', "n": "\n", "\\": "\\"}
+
+
+def _unescape_field(raw: str) -> str:
+    """Single-pass unescape matching encoder/Rust escaping without corrupting '\\\\n'."""
+    return re.sub(r"\\(.)", lambda m: _UNESCAPE_MAP.get(m.group(1), "\\" + m.group(1)), raw)
+
+
+def _extract_tag_block(text: str, open_tag: str, close_tag: str) -> str:
+    """Extracts a section block strictly by full-line section tags so inline values like '[/SEM]' cannot break framing."""
+    m_open = re.search(rf"(?m)^{re.escape(open_tag)}\r?$", text)
+    if not m_open:
+        return ""
+    m_close = re.search(rf"(?m)^{re.escape(close_tag)}\r?$", text[m_open.end():])
+    if not m_close:
+        return ""
+    return text[m_open.start():m_open.end() + m_close.end()]
 
 
 class IMGSTDInspector:
@@ -140,10 +158,7 @@ class IMGSTDInspector:
                 if cand.startswith("[SEM]"):
                     sem_block = cand
             if not sem_block and stream:
-                sem_start = stream.find("[SEM]")
-                sem_end = stream.find("[/SEM]")
-                if sem_start != -1 and sem_end != -1:
-                    sem_block = stream[sem_start:sem_end + 6]
+                sem_block = _extract_tag_block(stream, "[SEM]", "[/SEM]")
 
             if not txt_block and "TXT_OFFSET" in hdr_map and "TXT_LEN" in hdr_map:
                 txt_off = int(hdr_map["TXT_OFFSET"])
@@ -153,10 +168,7 @@ class IMGSTDInspector:
                     if cand.startswith("[TXT]"):
                         txt_block = cand
             if not txt_block and stream:
-                txt_start = stream.find("[TXT]")
-                txt_end = stream.find("[/TXT]")
-                if txt_start != -1 and txt_end != -1:
-                    txt_block = stream[txt_start:txt_end + 6]
+                txt_block = _extract_tag_block(stream, "[TXT]", "[/TXT]")
 
         texts: List[Dict[str, Any]] = []
         if txt_block:
@@ -170,26 +182,14 @@ class IMGSTDInspector:
                     split_idx = line.find(str_marker)
                     meta_part = line[:split_idx]
                     raw_str = line[split_idx + len(str_marker):-1]
-                    clean_str = (
-                        raw_str
-                        .replace('\\|', '|')
-                        .replace('\\"', '"')
-                        .replace('\\n', '\n')
-                        .replace('\\\\', '\\')
-                    )
+                    clean_str = _unescape_field(raw_str)
                 else:
                     parts = line.split("|")
                     meta_part = line
                     clean_str = ""
                     for p in parts:
                         if p.startswith('STR:"') and p.endswith('"'):
-                            clean_str = (
-                                p[5:-1]
-                                .replace('\\|', '|')
-                                .replace('\\"', '"')
-                                .replace('\\n', '\n')
-                                .replace('\\\\', '\\')
-                            )
+                            clean_str = _unescape_field(p[5:-1])
                             break
 
                 meta_parts = meta_part.split("|")
@@ -221,12 +221,7 @@ class IMGSTDInspector:
         for line in sem_block.split("\n"):
             line = line.strip()
             if line.startswith('SCENE_DESC:"') and line.endswith('"'):
-                scene_desc = (
-                    line[len('SCENE_DESC:"'):-1]
-                    .replace('\\|', '|')
-                    .replace('\\"', '"')
-                    .replace('\\\\', '\\')
-                )
+                scene_desc = _unescape_field(line[len('SCENE_DESC:"'):-1])
                 break
 
         # 4. Parse Regions (handle V01, V02, V03, and V04 formats)
@@ -256,7 +251,7 @@ class IMGSTDInspector:
                     i += 1
                 if closing_quote != -1:
                     attr_raw = line[start_p:closing_quote]
-                    attr_val = attr_raw.replace('\\"', '"').replace('\\|', '|').replace('\\\\', '\\')
+                    attr_val = _unescape_field(attr_raw)
                     line = line[:idx_attr] + line[closing_quote + 1:]
 
             # Extract |EMB:... safely

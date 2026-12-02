@@ -1113,10 +1113,12 @@ class VideoInspector:
 
     @staticmethod
     def _unescape_quoted(val: str) -> str:
+        import re
         s = val.strip()
         if len(s) >= 2 and s.startswith('"') and s.endswith('"'):
             s = s[1:-1]
-        return s.replace('\\|', '|').replace('\\"', '"').replace('\\n', '\n').replace('\\\\', '\\')
+        esc_map = {"|": "|", '"': '"', "n": "\n", "\\": "\\"}
+        return re.sub(r"\\(.)", lambda m: esc_map.get(m.group(1), "\\" + m.group(1)), s)
 
     def inspect(self, vidstd_source: str) -> Dict[str, Any]:
         t_start = time.perf_counter()

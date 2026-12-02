@@ -198,10 +198,12 @@ class IMGSTDEncoder:
                 logger.warning("VLM/CLIP captioning failed during encode (%s); continuing without generated caption.", exc)
 
         # 9. Format [SEM] block (V03/V04: KIND, CONF, COV fields, no RLE)
+        def _esc_single_line(v: object) -> str:
+            return str(v).replace('\\', '\\\\').replace('"', '\\"').replace('\r', '').replace('\n', ' ').replace('|', '\\|')
+
         sem_lines = ["[SEM]", f"REGIONS:{len(regions)}"]
         if self.version == "V04" and scene_desc:
-            esc_scene_desc = scene_desc.replace('\\', '\\\\').replace('"', '\\"').replace('\n', ' ').replace('|', '\\|')
-            sem_lines.append(f'SCENE_DESC:"{esc_scene_desc}"')
+            sem_lines.append(f'SCENE_DESC:"{_esc_single_line(scene_desc)}"')
         sem_lines.append(f"LABEL_MAP_Z85:{label_map_b85}")
 
         for r in regions:
@@ -211,16 +213,15 @@ class IMGSTDEncoder:
             kind_str = getattr(r, "kind", "OBJ")
             conf_str = f"{getattr(r, 'conf', 1.00):.2f}"
             refl_str = f"|REFL:{r.parent_structure[:4]}" if getattr(r, "is_reflection", False) and r.parent_structure else ""
-            name_str = f'|NAME:"{r.class_name}"' if getattr(r, "class_name", None) else ""
-            cat_str = f'|CAT:"{r.category}"' if getattr(r, "category", None) else ""
+            name_str = f'|NAME:"{_esc_single_line(r.class_name)}"' if getattr(r, "class_name", None) else ""
+            cat_str = f'|CAT:"{_esc_single_line(r.category)}"' if getattr(r, "category", None) else ""
             emb_str = ""
             if getattr(r, "embedding", None) is not None:
                 emb_b85 = RegionEmbeddingGenerator.encode_b85(r.embedding)
                 emb_str = f"|EMB:{emb_b85}"
             attr_str = ""
             if getattr(r, "attributes", None):
-                esc_attr = str(r.attributes).replace('"', '\\"').replace('\n', ' ').replace('|', '\\|')
-                attr_str = f'|ATTR:"{esc_attr}"'
+                attr_str = f'|ATTR:"{_esc_single_line(r.attributes)}"'
 
             sem_lines.append(
                 f"REG:{r.region_id}|KIND:{kind_str}|CLS:{r.class_id}{name_str}{cat_str}|CONF:{conf_str}|BOX:{bx},{by},{bw},{bh}|RGB:{rgb_str}|COV:{cov_str}{refl_str}{emb_str}{attr_str}"

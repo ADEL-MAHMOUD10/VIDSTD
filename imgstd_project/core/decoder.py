@@ -50,6 +50,8 @@ class IMGSTDDecoder:
         if not isinstance(input_source, str) or "\x00" in input_source:
             raise ValueError("Invalid IMGSTD input source.")
         if input_source.startswith("IMGSTD::"):
+            if len(input_source.encode("utf-8", errors="ignore")) > MAX_STREAM_BYTES:
+                raise ValueError(f"Stream exceeds maximum allowed size ({MAX_STREAM_BYTES} bytes).")
             return input_source
         if len(input_source) < 4096 and os.path.isfile(input_source):
             if os.path.getsize(input_source) > MAX_STREAM_BYTES:
@@ -370,11 +372,13 @@ class IMGSTDDecoder:
                 if candidate.startswith(open_tag):
                     return candidate
 
-        # Fallback: search
-        s = stream.find(open_tag)
-        e = stream.find(close_tag)
-        if s != -1 and e != -1:
-            return stream[s:e + len(close_tag)]
+        # Fallback: line-anchored search so literal tags inside quotes cannot truncate blocks
+        import re
+        m_open = re.search(rf"(?m)^{re.escape(open_tag)}\r?$", stream)
+        if m_open:
+            m_close = re.search(rf"(?m)^{re.escape(close_tag)}\r?$", stream[m_open.end():])
+            if m_close:
+                return stream[m_open.start():m_open.end() + m_close.end()]
         raise ValueError(f"Malformed stream: missing {open_tag} block.")
 
 

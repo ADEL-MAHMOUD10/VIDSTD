@@ -242,7 +242,25 @@ fn parse_kv_block(block: &str) -> HashMap<String, String> {
     map
 }
 
+fn find_tag_line(haystack: &str, tag: &str) -> Option<(usize, usize)> {
+    let mut offset = 0usize;
+    for line in haystack.split('\n') {
+        let line_len = line.len();
+        if line.trim_end_matches('\r') == tag {
+            return Some((offset, offset + line_len));
+        }
+        offset += line_len + 1;
+    }
+    None
+}
+
 fn extract_tag_block<'a>(text: &'a str, open_tag: &str, close_tag: &str) -> Option<&'a str> {
+    if let Some((_, open_end)) = find_tag_line(text, open_tag) {
+        let rest = &text[open_end..];
+        if let Some((close_start, _)) = find_tag_line(rest, close_tag) {
+            return Some(&rest[..close_start]);
+        }
+    }
     let start_pos = text.find(open_tag)?;
     let body_start = start_pos + open_tag.len();
     let end_pos = text[body_start..].find(close_tag)?;
