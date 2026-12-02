@@ -4,12 +4,21 @@ Exposes sandboxed resources and tools for Zero-Vision AI comprehension and bit-e
 """
 
 import os
+import re
+import math
 import json
 import logging
-from typing import Optional, Dict, Any
+from typing import Optional, Dict, Any, Tuple
 import numpy as np
 
 logger = logging.getLogger("imgstd.mcp")
+_WARNED_DEFAULT_SANDBOX = False
+MAX_MCP_INLINE_STREAM_BYTES = 32 * 1024 * 1024
+MAX_MCP_VIDEO_FRAMES = int(os.environ.get("IMGSTD_MCP_MAX_FRAMES", "18000"))
+
+_ALLOWED_IMAGE_OUT_EXTS = frozenset({".png", ".bmp", ".tiff", ".tif", ".webp", ".jpg", ".jpeg"})
+_ALLOWED_IMGSTD_OUT_EXTS = frozenset({".imgstd"})
+_ALLOWED_VIDSTD_OUT_EXTS = frozenset({".vidstd"})
 
 try:
     from mcp.server.mcpserver import MCPServer
@@ -40,9 +49,59 @@ SPEC_PATH = os.path.join(SPEC_DIR, "protocol_spec.md")
 
 
 def get_sandbox_root() -> str:
-    """Returns canonical filesystem sandbox root (IMGSTD_SANDBOX_ROOT or current working directory)."""
-    root = os.environ.get("IMGSTD_SANDBOX_ROOT") or os.getcwd()
-    return os.path.realpath(root)
+    """
+    Returns canonical filesystem sandbox root (IMGSTD_SANDBOX_ROOT or current working directory).
+    Set IMGSTD_STRICT_SANDBOX=1 to require explicit IMGSTD_SANDBOX_ROOT, and never allows
+    broad OS/drive roots implicitly when IMGSTD_SANDBOX_ROOT is unset.
+    """
+    global _WARNED_DEFAULT_SANDBOX
+    env_root = os.environ.get("IMGSTD_SANDBOX_ROOT")
+    if env_root:
+        return os.path.realpath(env_root)
+
+    if os.environ.get("IMGSTD_STRICT_SANDBOX", "").strip().lower() in ("1", "true", "yes"):
+        raise PermissionError("IMGSTD_SANDBOX_ROOT is required when IMGSTD_STRICT_SANDBOX is enabled.")
+
+    cwd = os.path.realpath(os.getcwd())
+    drive, tail = os.path.splitdrive(cwd)
+    if tail in ("", "/", "\\") or cwd.lower() in ("/etc", "/usr", "/bin", "/system", "c:\\windows", "c:\\windows\\system32"):
+        raise PermissionError(
+            f"Refusing broad system/root CWD '{cwd}' as implicit MCP sandbox. Set IMGSTD_SANDBOX_ROOT explicitly."
+        )
+    if not _WARNED_DEFAULT_SANDBOX:
+        logger.warning("IMGSTD_SANDBOX_ROOT not set; using CWD '%s' as MCP sandbox.", cwd)
+        _WARNED_DEFAULT_SANDBOX = True
+    return cwd
+
+
+def _ensure_safe_output_path(raw_path: str, allowed_exts: frozenset, overwrite: bool = False) -> str:
+    """Resolves output path inside sandbox, enforces safe media extension, and guards overwrites."""
+    safe_out = resolve_sandbox_path(raw_path, must_exist=False)
+    ext = os.path.splitext(safe_out)[1].lower()
+    if ext not in allowed_exts:
+        raise ValueError(
+            f"Unsupported output extension '{ext or '<none>'}' for '{os.path.basename(safe_out)}'. Allowed: {sorted(allowed_exts)}"
+        )
+    if not overwrite and os.path.exists(safe_out):
+        raise FileExistsError(
+            f"Refusing to overwrite existing file '{raw_path}' inside sandbox (pass overwrite=True to replace it)."
+        )
+    return safe_out
+
+
+def _validate_inline_stream_size(stream_str: str) -> None:
+    if len(stream_str.encode("utf-8", errors="ignore")) > MAX_MCP_INLINE_STREAM_BYTES:
+        raise ValueError(
+            f"Inline stream exceeds MCP size limit ({MAX_MCP_INLINE_STREAM_BYTES} bytes); pass a sandboxed file path instead."
+        )
+
+
+def _resolve_vidstd_source(vidstd_source: str) -> str:
+    """Resolves a VIDSTD stream string or sandboxed .vidstd file path safely."""
+    if isinstance(vidstd_source, str) and vidstd_source.startswith("VIDSTD::"):
+        _validate_inline_stream_size(vidstd_source)
+        return vidstd_source
+    return resolve_sandbox_path(vidstd_source, must_exist=True)
 
 
 def resolve_sandbox_path(raw_path: str, must_exist: bool = False) -> str:
@@ -71,13 +130,6 @@ def resolve_sandbox_path(raw_path: str, must_exist: bool = False) -> str:
         raise FileNotFoundError(f"File not found inside sandbox: {raw_path}")
 
     return resolved
-
-
-def _resolve_vidstd_source(vidstd_source: str) -> str:
-    """Resolves a VIDSTD stream string or sandboxed .vidstd file path safely."""
-    if isinstance(vidstd_source, str) and vidstd_source.startswith("VIDSTD::"):
-        return vidstd_source
-    return resolve_sandbox_path(vidstd_source, must_exist=True)
 
 
 @mcp.resource("imgstd://spec/v01")
@@ -114,12 +166,21 @@ def inspect_imgstd_code(imgstd_code: str) -> Dict[str, Any]:
     Args:
         imgstd_code: Raw IMGSTD:: stream string or sandbox-relative/contained .imgstd file path.
     """
-    source = imgstd_code if imgstd_code.startswith("IMGSTD::") else resolve_sandbox_path(imgstd_code, must_exist=True)
+    if isinstance(imgstd_code, str) and imgstd_code.startswith("IMGSTD::"):
+        _validate_inline_stream_size(imgstd_code)
+        source = imgstd_code
+    else:
+        source = resolve_sandbox_path(imgstd_code, must_exist=True)
     return inspect_imgstd(source)
 
 
 @mcp.tool()
-def decode_imgstd_to_image(imgstd_code: str, output_image_path: str, verify_sha: bool = True) -> Dict[str, Any]:
+def decode_imgstd_to_image(
+    imgstd_code: str,
+    output_image_path: str,
+    verify_sha: bool = True,
+    overwrite: bool = False,
+) -> Dict[str, Any]:
     """
     Restores an exact 8-bit original image from an IMGSTD stream inside the sandbox.
 
@@ -127,9 +188,14 @@ def decode_imgstd_to_image(imgstd_code: str, output_image_path: str, verify_sha:
         imgstd_code: Raw IMGSTD:: stream string or sandbox-contained .imgstd file path.
         output_image_path: Target path inside sandbox to write the restored image (e.g. 'restored.png').
         verify_sha: Set to False if decoding intentionally recolored/edited streams.
+        overwrite: Must be True to replace an existing file at output_image_path (default False).
     """
-    source = imgstd_code if imgstd_code.startswith("IMGSTD::") else resolve_sandbox_path(imgstd_code, must_exist=True)
-    safe_out = resolve_sandbox_path(output_image_path, must_exist=False)
+    if isinstance(imgstd_code, str) and imgstd_code.startswith("IMGSTD::"):
+        _validate_inline_stream_size(imgstd_code)
+        source = imgstd_code
+    else:
+        source = resolve_sandbox_path(imgstd_code, must_exist=True)
+    safe_out = _ensure_safe_output_path(output_image_path, _ALLOWED_IMAGE_OUT_EXTS, overwrite=overwrite)
     _, metrics = decode_imgstd(source, output_image_path=safe_out, verify_sha=verify_sha)
     return metrics
 
@@ -139,7 +205,8 @@ def encode_image_to_imgstd(
     input_image_path: str,
     output_code_path: Optional[str] = None,
     scene_model: Optional[str] = None,
-    enable_smolvlm2: Optional[bool] = None
+    enable_smolvlm2: Optional[bool] = None,
+    overwrite: bool = False,
 ) -> Dict[str, Any]:
     """
     Encodes a sandbox-contained 8-bit image into a Semantic-Lossless IMGSTD::V04 stream.
@@ -149,12 +216,13 @@ def encode_image_to_imgstd(
         output_code_path: Optional sandbox path to save the .imgstd file (default: <name>.imgstd).
         scene_model: Optional MobileCLIP2 model override (e.g. "mobileclip2-s0", "mobileclip2-s2", "mobileclip2-l-14").
         enable_smolvlm2: Optional override to run SmolVLM2 generative VLM captioning (true/false).
+        overwrite: Must be True to replace an existing file at output_code_path (default False).
     """
     safe_in = resolve_sandbox_path(input_image_path, must_exist=True)
     if not output_code_path:
         base = os.path.splitext(os.path.basename(safe_in))[0]
         output_code_path = f"{base}.imgstd"
-    safe_out = resolve_sandbox_path(output_code_path, must_exist=False)
+    safe_out = _ensure_safe_output_path(output_code_path, _ALLOWED_IMGSTD_OUT_EXTS, overwrite=overwrite)
 
     code, metrics = encode_image(
         safe_in,
@@ -203,19 +271,19 @@ def update_settings(
     sample_fps: Optional[float] = None,
     yolo_conf: Optional[float] = None,
     reset: bool = False,
-    download_on_select: bool = True
+    download_on_select: bool = False
 ) -> Dict[str, Any]:
     """
     Updates persistent model and performance settings for CLI and MCP runs.
-    Automatically downloads newly selected model weights when download_on_select=True.
+    Model auto-download from MCP is disabled by default (pass download_on_select=True to opt in).
 
     Args:
         scene_model: MobileCLIP2 variant ID ("mobileclip2-s0", "mobileclip2-s2", "mobileclip2-b", "mobileclip2-s3", "mobileclip2-s4", "mobileclip2-l-14").
         enable_smolvlm2: Enable (true) or disable (false) SmolVLM2 generative VLM by default.
-        sample_fps: Default sampling FPS for semantic_only video references (> 0).
+        sample_fps: Default sampling FPS for semantic_only video references (> 0 and <= 60).
         yolo_conf: Default YOLO detection confidence threshold (0.05 to 0.95).
         reset: Set true to restore lightweight CPU defaults.
-        download_on_select: If True (default), downloads newly selected models so they are ready locally.
+        download_on_select: Opt-in flag to download newly selected models (default False).
     """
     from imgstd_project.core.config import (
         save_settings,
@@ -240,8 +308,9 @@ def update_settings(
         "sample_fps": sample_fps,
         "yolo_conf": yolo_conf,
     })
+    allow_dl = os.environ.get("IMGSTD_MCP_ALLOW_DOWNLOADS", "1").strip().lower() not in ("0", "false", "no")
     downloaded_models = []
-    if download_on_select:
+    if download_on_select and allow_dl:
         if scene_model is not None:
             downloaded_models.append(download_model_weights(cfg["scene_model"], quiet=True))
         if enable_smolvlm2 is True:
@@ -256,46 +325,53 @@ def update_settings(
 
 
 def _load_stream_or_path(imgstd_code: str) -> str:
-    """Safely loads a raw IMGSTD stream or reads a strictly sandbox-contained UTF-8 file."""
+    """Safely loads a bounded raw IMGSTD stream or reads a strictly sandbox-contained UTF-8 file."""
     if not isinstance(imgstd_code, str) or not imgstd_code:
         raise ValueError("imgstd_code must be a non-empty stream or sandbox file path.")
     if imgstd_code.startswith("IMGSTD::"):
+        _validate_inline_stream_size(imgstd_code)
         return imgstd_code
     safe_path = resolve_sandbox_path(imgstd_code, must_exist=True)
+    if os.path.getsize(safe_path) > MAX_MCP_INLINE_STREAM_BYTES:
+        raise ValueError(f"IMGSTD file exceeds inspect/recolor memory limit ({MAX_MCP_INLINE_STREAM_BYTES} bytes).")
     with open(safe_path, "r", encoding="utf-8") as f:
         return f.read()
 
 
+def _find_section_span(text: str, open_tag: str, close_tag: str) -> Optional[Tuple[int, int]]:
+    m_open = re.search(rf"(?m)^{re.escape(open_tag)}\r?$", text)
+    if not m_open:
+        return None
+    m_close = re.search(rf"(?m)^{re.escape(close_tag)}\r?$", text[m_open.end():])
+    if not m_close:
+        return None
+    return m_open.start(), m_open.end() + m_close.end()
+
+
 def _recompute_imgstd_headers_and_crc(code: str) -> str:
     """Recomputes UTF-8 byte offsets in [HDR] and CRC32/TOTAL_BYTES in [END] after mutating [SEM]."""
-    import re
     import zlib
 
-    end_idx = code.find("\n[END]")
-    partial = code[:end_idx] if end_idx != -1 else code.rstrip("\n")
+    m_end = re.search(r"(?m)^\[END\]\r?$", code)
+    partial = code[:m_end.start()].rstrip("\r\n") if m_end else code.rstrip("\n")
 
-    sem_start = partial.find("[SEM]")
-    sem_end = partial.find("[/SEM]")
-    if sem_start == -1 or sem_end == -1:
+    sem_span = _find_section_span(partial, "[SEM]", "[/SEM]")
+    hdr_span = _find_section_span(partial, "[HDR]", "[/HDR]")
+    if sem_span is None or hdr_span is None:
         return code
-    sem_block = partial[sem_start:sem_end + 6]
+
+    sem_start, sem_end_full = sem_span
+    hdr_end_full = hdr_span[1]
+    sem_block = partial[sem_start:sem_end_full]
     sem_bytes = sem_block.encode("utf-8")
     sem_len = len(sem_bytes)
-
-    hdr_end = partial.find("[/HDR]")
-    if hdr_end == -1:
-        return code
-    hdr_end_full = hdr_end + 6
     hdr_part = partial[:hdr_end_full]
 
     sem_off = len((hdr_part + "\n").encode("utf-8"))
-    rest_after_sem = partial[sem_end + 6:]
 
-    # Locate [TXT] and [RES] offsets inside rest_after_sem
-    txt_start = partial.find("[TXT]")
-    txt_end = partial.find("[/TXT]")
-    if txt_start != -1 and txt_end != -1:
-        txt_block = partial[txt_start:txt_end + 6]
+    txt_span = _find_section_span(partial, "[TXT]", "[/TXT]")
+    if txt_span is not None:
+        txt_block = partial[txt_span[0]:txt_span[1]]
         txt_len = len(txt_block.encode("utf-8"))
         txt_off = sem_off + sem_len + 1
         res_off = txt_off + txt_len + 1
@@ -304,9 +380,8 @@ def _recompute_imgstd_headers_and_crc(code: str) -> str:
         txt_len = 0
         res_off = sem_off + sem_len + 1
 
-    res_start = partial.find("[RES]")
-    res_end = partial.find("[/RES]")
-    res_len = len(partial[res_start:res_end + 6].encode("utf-8")) if (res_start != -1 and res_end != -1) else 0
+    res_span = _find_section_span(partial, "[RES]", "[/RES]")
+    res_len = len(partial[res_span[0]:res_span[1]].encode("utf-8")) if res_span is not None else 0
 
     lm_rel = sem_bytes.find(b"LABEL_MAP_Z85:")
     if lm_rel != -1:
@@ -352,7 +427,14 @@ def recolor_imgstd_region(imgstd_code: str, region_id: str, new_rgb: list) -> di
     import re
     code = _load_stream_or_path(imgstd_code)
 
-    r_val, g_val, b_val = int(new_rgb[0]), int(new_rgb[1]), int(new_rgb[2])
+    if not isinstance(new_rgb, (list, tuple)) or len(new_rgb) != 3:
+        raise ValueError("new_rgb must be a 3-element [R, G, B] list with integers in 0..255.")
+    validated_rgb = []
+    for ch in new_rgb:
+        if isinstance(ch, bool) or not isinstance(ch, (int, np.integer)) or not (0 <= int(ch) <= 255):
+            raise ValueError(f"Invalid RGB channel value '{ch}': expected integer in 0..255.")
+        validated_rgb.append(int(ch))
+    r_val, g_val, b_val = validated_rgb
 
     # Match line starting with REG:{region_id}| and replace its RGB field
     pattern = rf"(REG:{re.escape(region_id)}\|(?:[^|]*\|)*?RGB:)\d+,\d+,\d+"
@@ -470,7 +552,8 @@ def encode_video_to_vidstd_tool(
     sample_fps: Optional[float] = None,
     max_frames: Optional[int] = None,
     scene_model: Optional[str] = None,
-    enable_smolvlm2: Optional[bool] = None
+    enable_smolvlm2: Optional[bool] = None,
+    overwrite: bool = False,
 ) -> Dict[str, Any]:
     """
     High-Throughput Lossless Video Encoder & Lightweight AI Reference Builder.
@@ -486,18 +569,31 @@ def encode_video_to_vidstd_tool(
         max_frames: Optional cap on processed frames.
         scene_model: Optional MobileCLIP2 model override (e.g. "mobileclip2-s0", "mobileclip2-s2", "mobileclip2-l-14").
         enable_smolvlm2: Optional override to run SmolVLM2 generative VLM (true/false).
+        overwrite: Must be True to replace an existing file at output_vidstd_path (default False).
     """
     safe_in = resolve_sandbox_path(video_path, must_exist=True)
     if not output_vidstd_path:
         base = os.path.splitext(os.path.basename(safe_in))[0]
         output_vidstd_path = f"{base}.vidstd"
-    safe_out = resolve_sandbox_path(output_vidstd_path, must_exist=False)
+    safe_out = _ensure_safe_output_path(output_vidstd_path, _ALLOWED_VIDSTD_OUT_EXTS, overwrite=overwrite)
+
+    if gop_size <= 0 or gop_size > 300:
+        raise ValueError("gop_size must be between 1 and 300.")
+    if sample_fps is not None and (not math.isfinite(sample_fps) or sample_fps <= 0 or sample_fps > 60.0):
+        raise ValueError("sample_fps must be between 0 (exclusive) and 60.0.")
+    max_cap = MAX_MCP_VIDEO_FRAMES
+    if max_frames is not None:
+        if max_frames <= 0 or max_frames > max_cap:
+            raise ValueError(f"max_frames must be between 1 and {max_cap}.")
+        eff_max_frames = max_frames
+    else:
+        eff_max_frames = max_cap
 
     _, metrics = encode_video_to_vidstd(
         safe_in,
         output_path=safe_out,
         gop_size=gop_size,
-        max_frames=max_frames,
+        max_frames=eff_max_frames,
         semantic_only=semantic_only,
         sample_fps=sample_fps,
         scene_model=scene_model,
@@ -520,6 +616,26 @@ def inspect_vidstd_timeline(vidstd_path: str) -> Dict[str, Any]:
     return inspect_vidstd(_resolve_vidstd_source(vidstd_path))
 
 
+def _parse_frame_num(raw: object) -> Optional[int]:
+    try:
+        s = str(raw or "").strip()
+        if "(" in s:
+            s = s.split("(", 1)[0].strip()
+        return int(s) if s else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _parse_frame_span(raw: object) -> Optional[Tuple[int, int]]:
+    try:
+        parts = str(raw or "").strip().split("-")
+        if len(parts) != 2:
+            return None
+        return int(parts[0].strip()), int(parts[1].strip())
+    except (TypeError, ValueError):
+        return None
+
+
 @mcp.tool()
 def query_vidstd_at_timestamp(vidstd_path: str, timestamp_sec: float) -> Dict[str, Any]:
     """
@@ -530,27 +646,33 @@ def query_vidstd_at_timestamp(vidstd_path: str, timestamp_sec: float) -> Dict[st
         vidstd_path: Sandbox-contained path to .vidstd file.
         timestamp_sec: Video timestamp in seconds (e.g. 5.5).
     """
+    if not math.isfinite(timestamp_sec) or timestamp_sec < 0:
+        raise ValueError("timestamp_sec must be a finite number >= 0.")
+
     inspection = inspect_vidstd(_resolve_vidstd_source(vidstd_path))
-    fps = inspection["video_metadata"]["fps"]
+    try:
+        fps = float(inspection.get("video_metadata", {}).get("fps", 24.0))
+    except (TypeError, ValueError):
+        fps = 24.0
+    if not math.isfinite(fps) or fps <= 0:
+        fps = 24.0
     target_frame = int(round(timestamp_sec * fps))
 
     # Find active scene
     active_scene = None
     for sc in inspection.get("scenes", []):
-        frames_part = sc.get("frames", "0-0")
-        if "-" in frames_part:
-            sf, ef = [int(v) for v in frames_part.split("-")]
-            if sf <= target_frame <= ef:
-                active_scene = sc
-                break
+        span = _parse_frame_span(sc.get("frames", ""))
+        if span is not None and span[0] <= target_frame <= span[1]:
+            active_scene = sc
+            break
 
     # Find active objects
     active_objects = []
     for trk in inspection.get("tracked_objects", []):
-        ff_str = trk.get("first_frame", "0(0.00s)")
-        lf_str = trk.get("last_frame", "0(0.00s)")
-        ff = int(ff_str.split("(")[0]) if "(" in ff_str else int(ff_str)
-        lf = int(lf_str.split("(")[0]) if "(" in lf_str else int(lf_str)
+        ff = _parse_frame_num(trk.get("first_frame"))
+        lf = _parse_frame_num(trk.get("last_frame"))
+        if ff is None or lf is None:
+            continue
 
         if ff <= target_frame <= lf:
             active_objects.append({
@@ -566,10 +688,10 @@ def query_vidstd_at_timestamp(vidstd_path: str, timestamp_sec: float) -> Dict[st
     # Find active texts
     active_texts = []
     for tt in inspection.get("text_events", []):
-        ff_str = tt.get("first_frame", "0(0.00s)")
-        lf_str = tt.get("last_frame", "0(0.00s)")
-        ff = int(ff_str.split("(")[0]) if "(" in ff_str else int(ff_str)
-        lf = int(lf_str.split("(")[0]) if "(" in lf_str else int(lf_str)
+        ff = _parse_frame_num(tt.get("first_frame"))
+        lf = _parse_frame_num(tt.get("last_frame"))
+        if ff is None or lf is None:
+            continue
 
         if ff <= target_frame <= lf:
             active_texts.append({
@@ -588,7 +710,12 @@ def query_vidstd_at_timestamp(vidstd_path: str, timestamp_sec: float) -> Dict[st
 
 
 @mcp.tool()
-def extract_lossless_video_frame(vidstd_path: str, frame_index: int, output_image_path: Optional[str] = None) -> Dict[str, Any]:
+def extract_lossless_video_frame(
+    vidstd_path: str,
+    frame_index: int,
+    output_image_path: Optional[str] = None,
+    overwrite: bool = False,
+) -> Dict[str, Any]:
     """
     O(1) Random-Access Bit-Exact Frame Extraction (< 35 ms).
     Seeks directly to the target GOP via GOP_OFFSET_TABLE, decodes the frame,
@@ -598,9 +725,13 @@ def extract_lossless_video_frame(vidstd_path: str, frame_index: int, output_imag
         vidstd_path: Path to .vidstd file.
         frame_index: 0-indexed integer frame number to extract.
         output_image_path: Optional path to save extracted frame (e.g. 'frame_45.png').
+        overwrite: Must be True to replace an existing file at output_image_path (default False).
     """
     safe_vid = _resolve_vidstd_source(vidstd_path)
-    safe_out = resolve_sandbox_path(output_image_path, must_exist=False) if output_image_path else None
+    safe_out = (
+        _ensure_safe_output_path(output_image_path, _ALLOWED_IMAGE_OUT_EXTS, overwrite=overwrite)
+        if output_image_path else None
+    )
     _, metrics = extract_vidstd_frame(safe_vid, frame_index, output_image_path=safe_out)
     if safe_out:
         metrics["output_path"] = safe_out
