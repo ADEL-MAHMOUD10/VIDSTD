@@ -13,8 +13,8 @@ import numpy as np
 
 logger = logging.getLogger("imgstd.vlm")
 
-# Pinned default Hugging Face revision for SmolVLM2 (never runs untrusted remote code)
-PINNED_SMOLVLM2_REVISION = "main"
+# Pinned Hugging Face commit SHA for SmolVLM2 (never runs untrusted remote code)
+PINNED_SMOLVLM2_REVISION = "4cde9d208e19519c36917aa170fffc7e381aa0ad"
 
 # Heavy neural dependencies (torch, transformers) are imported lazily ONLY when SmolVLM2 is enabled.
 torch = None

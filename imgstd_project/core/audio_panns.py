@@ -35,9 +35,12 @@ PANNS_FMAX = 14000.0
 PANNS_WEIGHTS_URL = (
     "https://zenodo.org/records/3987831/files/MobileNetV2_mAP%3D0.383.pth?download=1"
 )
+PANNS_PTH_SHA256 = "22437af9eb5ed1854b5ad285b4a17d5fc566f1a3b23df40db5541f5705ca340f"
 AUDIOSET_CSV_URL = (
-    "http://storage.googleapis.com/us_audioset/youtube_corpus/v1/csv/class_labels_indices.csv"
+    "https://storage.googleapis.com/us_audioset/youtube_corpus/v1/csv/class_labels_indices.csv"
 )
+AUDIOSET_CSV_SHA256 = "cdd1049833c4b86127c2773ac0d14a2754b6a6d0d1798002ed5c66e699708429"
+MAX_PANNS_DOWNLOAD_BYTES = 100 * 1024 * 1024
 
 # High-value foreground semantic groups mapped across all major AudioSet 527 domains
 _AUDIO_SEMANTIC_GROUPS: Dict[str, Tuple[str, ...]] = {
@@ -445,8 +448,50 @@ def _export_panns_mobilenetv2_onnx(pth_path: str, onnx_path: str) -> None:
     os.replace(tmp_onnx, onnx_path)
 
 
+def _sha256_file(path: str) -> str:
+    import hashlib
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _download_verified(url: str, dest_path: str, expected_sha256: str, max_bytes: int = MAX_PANNS_DOWNLOAD_BYTES) -> None:
+    """Downloads HTTPS asset into temp file with size cap and mandatory SHA-256 verification."""
+    import urllib.request
+    if not url.startswith("https://"):
+        raise ValueError(f"Refusing insecure non-HTTPS download URL: {url}")
+    tmp_path = f"{dest_path}.{os.getpid()}.tmp"
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "vidstd/1.0"})
+        total = 0
+        with urllib.request.urlopen(req, timeout=60) as resp, open(tmp_path, "wb") as out:
+            while True:
+                chunk = resp.read(1024 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise RuntimeError(f"Download from '{url}' exceeded safety size limit ({max_bytes} bytes).")
+                out.write(chunk)
+        actual = _sha256_file(tmp_path)
+        if actual.lower() != expected_sha256.lower():
+            raise RuntimeError(
+                f"SHA-256 verification failed for '{os.path.basename(dest_path)}': "
+                f"expected {expected_sha256}, got {actual}"
+            )
+        os.replace(tmp_path, dest_path)
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
+
 def ensure_panns_assets(weights_dir: Optional[str] = None, quiet: bool = False) -> Tuple[str, str]:
-    """Ensure `panns_mobilenetv2.onnx` and `class_labels_indices.csv` exist locally."""
+    """Ensure `panns_mobilenetv2.onnx` and `class_labels_indices.csv` exist locally with SHA-256 verification."""
     root = weights_dir or get_weights_root()
     panns_dir = os.path.join(root, "panns_mobilenetv2")
     os.makedirs(panns_dir, exist_ok=True)
@@ -456,26 +501,16 @@ def ensure_panns_assets(weights_dir: Optional[str] = None, quiet: bool = False) 
 
     if not os.path.exists(csv_path):
         if not quiet:
-            print("[*] Downloading AudioSet 527-class labels for PANNs...", flush=True)
-        import urllib.request
-        tmp_csv = f"{csv_path}.tmp"
-        urllib.request.urlretrieve(AUDIOSET_CSV_URL, tmp_csv)
-        os.replace(tmp_csv, csv_path)
+            print("[*] Downloading & verifying AudioSet 527-class labels for PANNs...", flush=True)
+        _download_verified(AUDIOSET_CSV_URL, csv_path, AUDIOSET_CSV_SHA256, max_bytes=1024 * 1024)
 
     if not os.path.exists(onnx_path):
         if not os.path.exists(pth_path):
             if not quiet:
-                print("[*] Downloading PANNs MobileNetV2 audio weights (~20 MB)...", flush=True)
-            tmp_pth = f"{pth_path}.tmp"
-            curl = shutil.which("curl") or shutil.which("curl.exe")
-            if curl:
-                subprocess.run([curl, "-sSL", "--fail", "-o", tmp_pth, PANNS_WEIGHTS_URL], check=True)
-            else:
-                import urllib.request
-                req = urllib.request.Request(PANNS_WEIGHTS_URL, headers={"User-Agent": "Mozilla/5.0"})
-                with urllib.request.urlopen(req, timeout=60) as r, open(tmp_pth, "wb") as out:
-                    shutil.copyfileobj(r, out)
-            os.replace(tmp_pth, pth_path)
+                print("[*] Downloading & verifying PANNs MobileNetV2 audio weights (~20 MB)...", flush=True)
+            _download_verified(PANNS_WEIGHTS_URL, pth_path, PANNS_PTH_SHA256, max_bytes=MAX_PANNS_DOWNLOAD_BYTES)
+        elif _sha256_file(pth_path).lower() != PANNS_PTH_SHA256.lower():
+            raise RuntimeError(f"Existing PANNs checkpoint '{pth_path}' failed SHA-256 check.")
 
         if not quiet:
             print("[*] Exporting PANNs MobileNetV2 to ONNX (one-time cache)...", flush=True)

@@ -115,7 +115,7 @@ MODEL_CATALOG: Dict[str, Dict[str, Any]] = {
 SMOLVLM2_INFO: Dict[str, Any] = {
     "id": "smolvlm2",
     "model_id": "HuggingFaceTB/SmolVLM2-500M-Video-Instruct",
-    "revision": "main",
+    "revision": "4cde9d208e19519c36917aa170fffc7e381aa0ad",
     "kind": "generative_vlm",
     "tier": "GENERATIVE VLM / HEAVY",
     "tier_label": "نموذج رؤية ولغة توليدي ثقيل (اختياري)",
@@ -307,10 +307,32 @@ def download_model_weights(model_id: str, quiet: bool = False) -> Dict[str, Any]
     }
 
 
-ONNX_RELEASE_BUNDLE_URL = os.environ.get(
-    "IMGSTD_ONNX_RELEASE_URL",
-    "https://github.com/ADEL-MAHMOUD10/VIDSTD/releases/latest/download/vidstd-onnx-weights-bundle.zip",
-)
+MAX_ONNX_ARCHIVE_BYTES = 512 * 1024 * 1024
+MAX_ONNX_ENTRY_BYTES = 256 * 1024 * 1024
+MAX_ONNX_TOTAL_EXTRACTED_BYTES = 1024 * 1024 * 1024
+
+
+def _strip_rel_prefix(raw_name: str) -> str:
+    norm = raw_name.replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    while norm.startswith("/"):
+        norm = norm[1:]
+    return norm
+
+
+def _default_onnx_release_url() -> str:
+    manifest_file = os.path.join(os.path.dirname(os.path.dirname(__file__)), "spec", "onnx_manifest.json")
+    tag = "v1.0.0"
+    if os.path.isfile(manifest_file):
+        with open(manifest_file, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if isinstance(data, dict) and data.get("release_tag"):
+            tag = str(data["release_tag"])
+    return f"https://github.com/ADEL-MAHMOUD10/VIDSTD/releases/download/{tag}/vidstd-onnx-weights-bundle.zip"
+
+
+ONNX_RELEASE_BUNDLE_URL = os.environ.get("IMGSTD_ONNX_RELEASE_URL") or _default_onnx_release_url()
 
 
 def get_ort_providers() -> List[str]:
@@ -400,26 +422,37 @@ def install_verified_onnx_bundle(
 
     stage_dir = tempfile.mkdtemp(prefix="onnx_stage_", dir=target_weights)
     verified_files: List[str] = []
+    total_extracted = 0
     try:
+        if os.path.getsize(archive_path) > MAX_ONNX_ARCHIVE_BYTES:
+            raise RuntimeError(f"ONNX release bundle exceeds maximum allowed archive size ({MAX_ONNX_ARCHIVE_BYTES} bytes).")
+
         with zipfile.ZipFile(archive_path, "r") as zf:
             if expected_manifest is None:
                 if "onnx_manifest.json" not in zf.namelist():
                     raise RuntimeError("ONNX release bundle is missing 'onnx_manifest.json' for SHA-256 verification.")
+                manifest_info = zf.getinfo("onnx_manifest.json")
+                if manifest_info.file_size > 2 * 1024 * 1024:
+                    raise RuntimeError("Embedded onnx_manifest.json exceeds safety size limit.")
                 expected_manifest = json.loads(zf.read("onnx_manifest.json").decode("utf-8"))
 
             files_map = expected_manifest.get("files") if isinstance(expected_manifest, dict) else None
             if not isinstance(files_map, dict) or not files_map:
                 raise RuntimeError("ONNX manifest contains no verified file entries.")
 
-            norm_expected = {k.replace("\\", "/").lstrip("./"): v for k, v in files_map.items()}
+            norm_expected = {_strip_rel_prefix(k): v for k, v in files_map.items()}
             archive_entries: Dict[str, zipfile.ZipInfo] = {}
 
             for info in zf.infolist():
                 if info.is_dir():
                     continue
-                norm_name = info.filename.replace("\\", "/").lstrip("./")
+                norm_name = _strip_rel_prefix(info.filename)
+                if not norm_name or ".." in norm_name.split("/"):
+                    raise RuntimeError(f"Blocked unsafe zip path traversal entry: '{info.filename}'")
                 if norm_name == "onnx_manifest.json":
                     continue
+                if info.file_size > MAX_ONNX_ENTRY_BYTES:
+                    raise RuntimeError(f"ONNX archive entry '{norm_name}' exceeds max entry size limit ({MAX_ONNX_ENTRY_BYTES} bytes).")
                 dest = os.path.abspath(os.path.join(stage_dir, norm_name))
                 if os.path.commonpath([stage_dir, dest]) != stage_dir:
                     raise RuntimeError(f"Blocked unsafe zip path traversal entry: '{info.filename}'")
@@ -429,10 +462,30 @@ def install_verified_onnx_bundle(
                 if rel_key not in archive_entries:
                     raise RuntimeError(f"ONNX release bundle is missing manifest-required file: '{rel_key}'")
                 info = archive_entries[rel_key]
+                declared_size = meta.get("size_bytes")
+                max_read = min(
+                    MAX_ONNX_ENTRY_BYTES,
+                    int(declared_size) if isinstance(declared_size, (int, float)) and int(declared_size) > 0 else MAX_ONNX_ENTRY_BYTES,
+                )
                 dest = os.path.abspath(os.path.join(stage_dir, rel_key))
                 os.makedirs(os.path.dirname(dest), exist_ok=True)
+                written = 0
                 with zf.open(info, "r") as src, open(dest, "wb") as dst:
-                    shutil.copyfileobj(src, dst)
+                    while True:
+                        chunk = src.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        written += len(chunk)
+                        if written > max_read:
+                            raise RuntimeError(
+                                f"Decompressed ONNX entry '{rel_key}' exceeded allowed/declared size ({max_read} bytes)."
+                            )
+                        total_extracted += len(chunk)
+                        if total_extracted > MAX_ONNX_TOTAL_EXTRACTED_BYTES:
+                            raise RuntimeError(
+                                f"Total extracted ONNX bundle size exceeded safety ceiling ({MAX_ONNX_TOTAL_EXTRACTED_BYTES} bytes)."
+                            )
+                        dst.write(chunk)
 
                 expected_sha = str(meta.get("sha256", "")).lower()
                 if len(expected_sha) != 64:
@@ -487,10 +540,16 @@ def download_onnx_release_bundle(
             print(f"[*] Downloading verified Pure-ONNX release bundle from {url}...")
         req = urllib.request.Request(url, headers={"User-Agent": "vidstd-setup/1.0"})
         with urllib.request.urlopen(req, timeout=timeout_sec) as resp, open(tmp_zip, "wb") as out_f:
+            total_dl = 0
             while True:
                 chunk = resp.read(1024 * 1024)
                 if not chunk:
                     break
+                total_dl += len(chunk)
+                if total_dl > MAX_ONNX_ARCHIVE_BYTES:
+                    raise RuntimeError(
+                        f"Downloaded ONNX archive exceeded safety ceiling ({MAX_ONNX_ARCHIVE_BYTES} bytes)."
+                    )
                 out_f.write(chunk)
         return install_verified_onnx_bundle(tmp_zip, weights_dir=target_weights, manifest=manifest, quiet=quiet)
     finally:
@@ -611,8 +670,8 @@ def save_settings(updates: Dict[str, Any]) -> Dict[str, Any]:
         cfg["enable_smolvlm2"] = bool(updates["enable_smolvlm2"])
     if "sample_fps" in updates and updates["sample_fps"] is not None:
         val = float(updates["sample_fps"])
-        if val <= 0:
-            raise ValueError("sample_fps must be > 0.")
+        if val <= 0 or val > 60.0:
+            raise ValueError("sample_fps must be between 0 (exclusive) and 60.0.")
         cfg["sample_fps"] = val
     if "yolo_conf" in updates and updates["yolo_conf"] is not None:
         val = float(updates["yolo_conf"])
