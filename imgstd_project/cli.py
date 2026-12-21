@@ -518,14 +518,19 @@ def cmd_config(args):
         if not updates:
             raise ValueError("Provide at least one setting to update (e.g. --scene-model mobileclip2-s2 or --smolvlm2 on).")
 
+        prev_cfg = load_settings()
         cfg = save_settings(updates)
         quiet = getattr(args, "json", False)
         dl_results = []
         if not getattr(args, "no_download", False):
-            if "scene_model" in updates:
-                dl_results.append(download_model_weights(cfg["scene_model"], quiet=quiet))
-            if updates.get("enable_smolvlm2") is True:
-                dl_results.append(download_model_weights("smolvlm2", quiet=quiet))
+            try:
+                if "scene_model" in updates:
+                    dl_results.append(download_model_weights(cfg["scene_model"], quiet=quiet))
+                if updates.get("enable_smolvlm2") is True:
+                    dl_results.append(download_model_weights("smolvlm2", quiet=quiet))
+            except Exception:
+                save_settings(prev_cfg)
+                raise
 
         if quiet:
             cat = get_model_catalog()

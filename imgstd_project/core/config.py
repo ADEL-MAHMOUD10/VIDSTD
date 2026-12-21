@@ -292,6 +292,15 @@ def download_model_weights(model_id: str, quiet: bool = False) -> Dict[str, Any]
 
     ok = analyzer._ensure_loaded()
     if not ok:
+        try:
+            import open_clip  # noqa: F401
+        except ImportError as exc:
+            raise RuntimeError(
+                f"'{canon_id}' is not bundled in the core Pure-ONNX release and requires the optional [vision] stack "
+                f"(torch + open_clip_torch) to download & export. Install with `[full]` (e.g. "
+                f"`$env:VIDSTD_FULL='1'; irm ... | iex` or `pip install \"imgstd[vision] @ ...\"`), "
+                f"or keep using the Pure-ONNX 'mobileclip2-s0'."
+            ) from exc
         raise RuntimeError(
             f"Failed to download/initialize '{canon_id}'. Check internet connection and open_clip_torch installation."
         )
