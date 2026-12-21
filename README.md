@@ -62,12 +62,25 @@ Measured on Windows 11, 12-core x86_64 CPU-only (`PyTorch CPU`), comparing stand
 
 ---
 
-## Quick Start (2 Commands, Zero-PyTorch)
+## Quick Start (One-Line Install, Zero Prerequisites)
 
-Install the Pure-ONNX CLI & MCP server directly (using `pip`, `pipx`, or `uv`), then download & SHA-256 verify the core weights:
+**Recommended (Windows / Linux / macOS — no Python or Git required):**  
+Automatically installs `uv` + Python 3.12, installs the Pure-ONNX `vidstd` CLI & MCP server, downloads & SHA-256 verifies all core weights, and runs `vidstd doctor`:
+
+```powershell
+# Windows PowerShell (Recommended):
+irm https://raw.githubusercontent.com/ADEL-MAHMOUD10/VIDSTD/main/scripts/install.ps1 | iex
+```
 
 ```bash
-# Option A — Fast global CLI install (recommended if you have uv or pipx):
+# Linux / macOS:
+curl -fsSL https://raw.githubusercontent.com/ADEL-MAHMOUD10/VIDSTD/main/scripts/install.sh | bash
+```
+
+**Alternative (`uv` / `pip` if you already have Python & Git):**
+
+```bash
+# Option A — Fast global CLI install:
 uv tool install "git+https://github.com/ADEL-MAHMOUD10/VIDSTD.git"
 
 # Option B — Standard pip inside your environment:
@@ -76,18 +89,6 @@ pip install "git+https://github.com/ADEL-MAHMOUD10/VIDSTD.git"
 # Download & SHA-256 verify Pure-ONNX core vision + audio models, then check environment:
 vidstd setup
 vidstd doctor
-```
-
-**One-Line Installers** (creates an isolated env, installs `vidstd`, runs `setup` & `doctor`):
-
-```bash
-# Linux / macOS:
-curl -fsSL https://raw.githubusercontent.com/ADEL-MAHMOUD10/VIDSTD/main/scripts/install.sh | bash
-```
-
-```powershell
-# Windows PowerShell:
-irm https://raw.githubusercontent.com/ADEL-MAHMOUD10/VIDSTD/main/scripts/install.ps1 | iex
 ```
 
 **Docker (with `ffmpeg` preinstalled for CLI or MCP):**
