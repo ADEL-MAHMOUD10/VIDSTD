@@ -183,58 +183,77 @@ class VideoEncoder:
         scene_start_f = 0
         scene_open_conf = 0.0
         scene_peak_mad = 0.0
-        scene_peak_frame_idx = -1
-        scene_peak_frame: Optional[np.ndarray] = None
+        scene_motion_peak_candidates: List[Tuple[float, int, np.ndarray]] = []
         scene_audio_peak_frame: Optional[np.ndarray] = None
         scene_audio_peak_candidates: List[Tuple[float, int, np.ndarray]] = []
+        peak_min_gap_frames = max(1, int(round(fps * 0.45)))
+
+        def _push_peak_candidate(
+            candidates: List[Tuple[float, int, np.ndarray]],
+            score: float,
+            cand_idx: int,
+            cand_frame: np.ndarray,
+            max_count: int = 3,
+        ) -> None:
+            for i, (ex_score, ex_idx, _) in enumerate(candidates):
+                if abs(ex_idx - cand_idx) < peak_min_gap_frames:
+                    if score > ex_score:
+                        candidates[i] = (score, cand_idx, cand_frame)
+                    return
+            candidates.append((score, cand_idx, cand_frame))
+            if len(candidates) > max_count:
+                candidates.sort(key=lambda item: item[0], reverse=True)
+                del candidates[max_count:]
 
         def _finalize_scene_vlm_caption(scene_end_f: int):
             nonlocal scene_audio_peak_frame
             if not tracker.scenes:
                 return
 
-            peak_notes: List[str] = []
+            clip_analyzer = get_mobileclip_analyzer(model_name=self.scene_model)
+            existing_ctx = tracker.scenes[-1].context.lower()
             checked_indices: set[int] = set()
-            if scene_peak_frame is not None and scene_peak_mad >= 14.0 and scene_peak_frame_idx > scene_start_f:
-                checked_indices.add(scene_peak_frame_idx)
-                try:
-                    peak_clip = get_mobileclip_analyzer(scene_model=self.scene_model).analyze(scene_peak_frame)
-                    if peak_clip:
-                        peak_t = scene_peak_frame_idx / max(1.0, fps)
-                        evt = SmolVLM2Captioner.format_event_tag(peak_clip)
-                        existing_ctx = tracker.scenes[-1].context.lower()
-                        if evt and evt.lower() not in existing_ctx:
-                            peak_notes.append(f"[Peak @ {peak_t:.2f}s: {evt}]")
-                except Exception as exc:
-                    logger.debug("Intra-scene peak CLIP check failed (%s).", exc)
+            collected_peaks: List[Tuple[float, int, np.ndarray, str, float]] = []
 
-            if scene_audio_peak_candidates:
-                best_ap: Optional[Tuple[float, int, np.ndarray, str]] = None
-                clip_analyzer = get_mobileclip_analyzer(scene_model=self.scene_model)
-                existing_ctx = tracker.scenes[-1].context.lower()
-                for _, ap_idx, ap_frm in scene_audio_peak_candidates:
-                    if ap_idx <= scene_start_f or ap_idx in checked_indices:
+            def _eval_peak_candidates(cands: List[Tuple[float, int, np.ndarray]], label: str) -> None:
+                for _, pk_idx, pk_frm in sorted(cands, key=lambda item: item[0], reverse=True)[:3]:
+                    if pk_idx <= scene_start_f or pk_idx in checked_indices:
                         continue
-                    checked_indices.add(ap_idx)
+                    checked_indices.add(pk_idx)
                     try:
-                        ap_clip = clip_analyzer.analyze(ap_frm)
-                        if ap_clip:
-                            ap_evt = SmolVLM2Captioner.format_event_tag(ap_clip)
-                            if ap_evt:
-                                margin = float(ap_clip.get("event_sim", 0.0)) - float(ap_clip.get("event_calm_sim", 0.0))
-                                if best_ap is None or margin > best_ap[0]:
-                                    best_ap = (margin, ap_idx, ap_frm, ap_evt)
+                        pk_clip = clip_analyzer.analyze(pk_frm)
+                        if pk_clip:
+                            pk_evt = SmolVLM2Captioner.format_event_tag(pk_clip)
+                            if pk_evt:
+                                margin = float(pk_clip.get("event_sim", 0.0)) - float(pk_clip.get("event_calm_sim", 0.0))
+                                collected_peaks.append((margin, pk_idx, pk_frm, pk_evt, pk_idx / max(1.0, fps)))
                     except Exception as exc:
-                        logger.debug("Audio-guided peak CLIP check failed (%s).", exc)
+                        logger.debug("%s peak CLIP check failed (%s).", label, exc)
 
-                if best_ap is not None:
-                    _, best_idx, best_frm, best_evt = best_ap
-                    scene_audio_peak_frame = best_frm
-                    ap_t = best_idx / max(1.0, fps)
-                    if best_evt.lower() not in existing_ctx and not any(best_evt.lower() in n.lower() for n in peak_notes):
-                        peak_notes.append(f"[Peak @ {ap_t:.2f}s: {best_evt}]")
-                elif scene_audio_peak_frame is None:
-                    scene_audio_peak_frame = scene_audio_peak_candidates[0][2]
+            if scene_peak_mad >= 14.0 and scene_motion_peak_candidates:
+                _eval_peak_candidates(scene_motion_peak_candidates, "Intra-scene motion")
+            if scene_audio_peak_candidates:
+                _eval_peak_candidates(scene_audio_peak_candidates, "Audio-guided")
+
+            if collected_peaks:
+                collected_peaks.sort(key=lambda item: item[0], reverse=True)
+                scene_audio_peak_frame = collected_peaks[0][2]
+            elif scene_audio_peak_frame is None and scene_audio_peak_candidates:
+                scene_audio_peak_frame = scene_audio_peak_candidates[0][2]
+
+            # Keep up to 3 distinct chronological peak notes per scene
+            scene_start_t = scene_start_f / max(1.0, fps)
+            selected_notes: List[Tuple[float, str]] = []
+            for margin, pk_idx, _, pk_evt, pk_t in collected_peaks:
+                if pk_evt.lower() in existing_ctx and abs(pk_t - scene_start_t) < 1.0:
+                    continue
+                if any(ev.lower() == pk_evt.lower() and abs(t_prev - pk_t) < 0.90 for t_prev, ev in selected_notes):
+                    continue
+                selected_notes.append((pk_t, pk_evt))
+                if len(selected_notes) >= 3:
+                    break
+            selected_notes.sort(key=lambda item: item[0])
+            peak_notes = [f"[Peak @ {t_s:.2f}s: {ev}]" for t_s, ev in selected_notes]
 
             sc_dur = max(0, scene_end_f - scene_start_f) / max(1.0, fps)
             should_run_vlm = (
@@ -246,11 +265,16 @@ class VideoEncoder:
                 try:
                     vlm = get_vlm_captioner(enable_neural=True, scene_model=self.scene_model)
                     burst = list(scene_burst_frames)
-                    if scene_audio_peak_frame is not None and len(burst) >= 2:
-                        burst.insert(len(burst) // 2, scene_audio_peak_frame)
-                    elif scene_peak_frame is not None and len(burst) >= 2:
-                        burst.insert(len(burst) // 2, scene_peak_frame)
-                    clip_caption = vlm.caption_video_clip(burst[:4], fps=fps)
+                    peak_frames_for_vlm = [item[2] for item in sorted(collected_peaks[:3], key=lambda item: item[1])]
+                    if not peak_frames_for_vlm and scene_audio_peak_frame is not None:
+                        peak_frames_for_vlm = [scene_audio_peak_frame]
+                    elif not peak_frames_for_vlm and scene_motion_peak_candidates:
+                        peak_frames_for_vlm = [item[2] for item in scene_motion_peak_candidates[:3]]
+                    if peak_frames_for_vlm and len(burst) >= 2:
+                        mid_pos = len(burst) // 2
+                        for offset_i, p_frm in enumerate(peak_frames_for_vlm[:3]):
+                            burst.insert(mid_pos + offset_i, p_frm)
+                    clip_caption = vlm.caption_video_clip(burst[:6], fps=fps)
                     if clip_caption and "Empty video sequence" not in clip_caption:
                         tracker.scenes[-1].context = clip_caption
                 except Exception as exc:
@@ -307,17 +331,16 @@ class VideoEncoder:
                     scene_start_f = f_idx
                     scene_open_conf = 0.0
                     scene_peak_mad = 0.0
-                    scene_peak_frame_idx = -1
-                    scene_peak_frame = None
+                    scene_motion_peak_candidates.clear()
                     scene_audio_peak_frame = None
                     scene_audio_peak_candidates.clear()
                     current_scene_num += 1
                     print(f"[*] Scene cut detected at frame {f_idx} ({f_idx / fps:.2f}s) -> Scene {current_scene_num:03d}", flush=True)
                     tracker.start_new_scene(f_idx, context=f"Scene cut {current_scene_num:03d}")
-                elif f_idx > scene_start_f and mad > scene_peak_mad:
-                    scene_peak_mad = mad
-                    scene_peak_frame_idx = f_idx
-                    scene_peak_frame = frame
+                elif f_idx > scene_start_f and mad >= 14.0:
+                    if mad > scene_peak_mad:
+                        scene_peak_mad = mad
+                    _push_peak_candidate(scene_motion_peak_candidates, float(mad), f_idx, frame, max_count=3)
 
                 if audio_peak_times and f_idx > scene_start_f:
                     curr_t_sec = f_idx / max(1.0, fps)
@@ -331,11 +354,8 @@ class VideoEncoder:
                             near_peak = True
                             break
                         scan_p += 1
-                    if near_peak and not any(idx == f_idx for _, idx, _ in scene_audio_peak_candidates):
-                        scene_audio_peak_candidates.append((float(mad), f_idx, frame))
-                        if len(scene_audio_peak_candidates) > 4:
-                            scene_audio_peak_candidates.sort(key=lambda item: item[0], reverse=True)
-                            del scene_audio_peak_candidates[4:]
+                    if near_peak:
+                        _push_peak_candidate(scene_audio_peak_candidates, float(mad), f_idx, frame, max_count=3)
                         if scene_audio_peak_frame is None:
                             scene_audio_peak_frame = frame
 
@@ -470,7 +490,7 @@ class VideoEncoder:
             duration_sec = round(total_frames / fps, 2) if total_frames > 0 else 0.0
             _finalize_scene_vlm_caption(max(0, last_f_idx))
             scene_burst_frames.clear()
-            scene_peak_frame = None
+            scene_motion_peak_candidates.clear()
             tracker.finalize(total_frames)
             sample_step = media_info.get("sample_step", 1)
             cam_events = cam_tracker.compile_timeline_events(sample_step=sample_step)

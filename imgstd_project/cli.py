@@ -436,6 +436,55 @@ def cmd_setup(args):
     for item in dl_list:
         print(f"    - {item['model_id']:<16}: {item['status']}")
 
+    from imgstd_project.core.config import collect_doctor_report
+    doc = collect_doctor_report()
+    if not doc["ffmpeg"]["available"]:
+        print(f"\n[!] Note: `ffmpeg` not found on PATH (needed for audio & video muxing).")
+        print(f"    Install via: {doc['ffmpeg']['install_hint']}")
+    else:
+        print(f"    - ffmpeg:           {doc['ffmpeg']['path']}")
+    print("    - Run `vidstd doctor` anytime to verify environment & acceleration status.")
+
+
+def cmd_doctor(args):
+    from imgstd_project.core.config import collect_doctor_report
+
+    rep = collect_doctor_report()
+    if getattr(args, "json", False):
+        print(json.dumps(rep, indent=2, ensure_ascii=False))
+        return
+
+    print("=== IMGSTD / VIDSTD Environment Doctor ===")
+    print(f"  - Python:           {rep['python_version']} ({rep['platform']})")
+    print(f"  - Hardware:         {rep['hardware']['device'].upper()} ({rep['hardware']['cpu_cores']} cores)")
+    ff = rep["ffmpeg"]
+    if ff["available"]:
+        print(f"  - ffmpeg:           OK ({ff['path']})")
+    else:
+        print(f"  - ffmpeg:           MISSING -> install with: {ff['install_hint']}")
+
+    ort = rep["onnxruntime"]
+    if ort["available"]:
+        provs = ", ".join(ort["providers"]) or "none"
+        print(f"  - ONNX Runtime:     {ort['version']} (providers: {provs})")
+    else:
+        print("  - ONNX Runtime:     MISSING -> pip install onnxruntime")
+
+    rs = rep["rust_acceleration"]
+    print(f"  - Rust PyO3 (_imgstd_rs): {'AVAILABLE' if rs['pyo3_extension'] else 'not compiled (using NumPy fallback)'}")
+    print(f"  - Rust CLI (vidstd-fast): {rs['vidstd_fast_cli'] or 'not found on PATH (optional)'}")
+
+    wc = rep["weights_cache"]
+    print(f"  - Weights Root:     {wc['weights_root']}")
+    print(
+        f"  - Core ONNX Cache:  {wc['cached_count']}/{wc['pinned_manifest_total']} files"
+        + (" (run `vidstd setup`)" if wc["missing_files"] else " (ready)")
+    )
+    print(
+        f"  - Active Scene:     {wc['active_scene_model']} "
+        + ("(cached)" if wc["active_scene_cached"] else "(will auto-download on first run)")
+    )
+
 
 def cmd_config(args):
     from imgstd_project.core.config import (
@@ -548,6 +597,11 @@ def main():
     p_setup.add_argument("--smolvlm2", help="Also enable and download SmolVLM2-500M-Video-Instruct (~1 GB)", action="store_true")
     p_setup.add_argument("--json", help="Output setup result as JSON", action="store_true")
     p_setup.set_defaults(func=cmd_setup)
+
+    # Doctor command (check ffmpeg, ORT providers, Rust acceleration, weights cache)
+    p_doc = subparsers.add_parser("doctor", help="Check Python, ffmpeg, ONNX Runtime, Rust acceleration, and cached weights")
+    p_doc.add_argument("--json", help="Output diagnostics as JSON", action="store_true")
+    p_doc.set_defaults(func=cmd_doctor)
 
     # Models catalog command
     p_models = subparsers.add_parser("models", help="List available MobileCLIP2 & SmolVLM2 models with hardware tiers and tips")

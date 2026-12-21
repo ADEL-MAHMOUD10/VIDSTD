@@ -62,43 +62,64 @@ Measured on Windows 11, 12-core x86_64 CPU-only (`PyTorch CPU`), comparing stand
 
 ---
 
-## Quick Start (Fresh Clone)
+## Quick Start (2 Commands, Zero-PyTorch)
 
-### 1. Clone & Install
+Install the Pure-ONNX CLI & MCP server directly (using `pip`, `pipx`, or `uv`), then download & SHA-256 verify the core weights:
 
 ```bash
+# Option A — Fast global CLI install (recommended if you have uv or pipx):
+uv tool install "git+https://github.com/ADEL-MAHMOUD10/VIDSTD.git"
+
+# Option B — Standard pip inside your environment:
+pip install "git+https://github.com/ADEL-MAHMOUD10/VIDSTD.git"
+
+# Download & SHA-256 verify Pure-ONNX core vision + audio models, then check environment:
+vidstd setup
+vidstd doctor
+```
+
+**One-Line Installers** (creates an isolated env, installs `vidstd`, runs `setup` & `doctor`):
+
+```bash
+# Linux / macOS:
+curl -fsSL https://raw.githubusercontent.com/ADEL-MAHMOUD10/VIDSTD/main/scripts/install.sh | bash
+```
+
+```powershell
+# Windows PowerShell:
+irm https://raw.githubusercontent.com/ADEL-MAHMOUD10/VIDSTD/main/scripts/install.ps1 | iex
+```
+
+**Docker (with `ffmpeg` preinstalled for CLI or MCP):**
+
+```bash
+docker build -t vidstd .
+docker run --rm -v "$PWD:/workspace" vidstd vid-ref /workspace/video.mp4 -o /workspace/video_ref.vidstd
+```
+
+<details>
+<summary>Optional extras (SmolVLM2 / custom YOLO-World vocabs) &amp; Contributor Local Clone</summary>
+
+```bash
+# Install optional heavy PyTorch/VLM extras:
+pip install "imgstd[full] @ git+https://github.com/ADEL-MAHMOUD10/VIDSTD.git"
+
+# Or clone locally for development / editable install:
 git clone https://github.com/ADEL-MAHMOUD10/VIDSTD.git
 cd VIDSTD
 python -m venv .venv
-# Linux / macOS:
-source .venv/bin/activate
-# Windows PowerShell:
-# .\.venv\Scripts\Activate.ps1
-
-# Core Pure-ONNX CLI / MCP / Encoder / Decoder / OCR / Audio (Zero-PyTorch & Zero-PyAV):
-pip install -e . --no-build-isolation
-
-# Optional heavy vision/VLM extras (only needed for custom YOLO-World vocabs, SmolVLM2, or local ONNX export):
-pip install -r requirements.txt
-pip install -e . --no-build-isolation --no-deps
+# Linux/macOS: source .venv/bin/activate  |  Windows: .\.venv\Scripts\Activate.ps1
+pip install -e ".[dev]"
 ```
 
-Verify global CLI registration:
+</details>
 
-```bash
-vidstd --version
-vidstd --help
-```
-
-### 2. Initialize Models (One-Time Setup or Auto-Download on Demand)
+### Optional: Select Extra Models During Setup
 
 Model weights are excluded from Git (`weights/` is gitignored) and stored cleanly inside `./weights` (or `~/.imgstd/weights` when installed outside a repo). Running `vidstd setup` fetches the Pure-ONNX weights bundle from GitHub Releases and verifies every `.onnx` / `.npz` checksum via **SHA-256** (`imgstd_project/spec/onnx_manifest.json`):
 
 ```bash
-# Download & SHA-256 verify Pure-ONNX core vision + audio models (Zero-PyTorch):
-vidstd setup
-
-# Or also select & download a specific MobileCLIP2 variant and/or SmolVLM2 (requires [vision]/[neural]):
+# Optional: also select & download a specific MobileCLIP2 variant and/or SmolVLM2 (requires [full]):
 vidstd setup --model mobileclip2-s2 --smolvlm2
 ```
 

@@ -812,3 +812,91 @@ def get_model_catalog() -> Dict[str, Any]:
         "generative_vlm": vlm_entry,
         "tips": get_hardware_tips(cfg),
     }
+
+
+def collect_doctor_report() -> Dict[str, Any]:
+    """
+    Inspects runtime readiness: Python, ffmpeg, ONNX Runtime providers,
+    native Rust acceleration (_imgstd_rs & vidstd-fast), and cached weights.
+    """
+    import importlib
+    import platform
+    import shutil
+    import sys
+
+    weights_root = get_weights_root()
+    ffmpeg_path = shutil.which("ffmpeg")
+    if sys.platform == "win32":
+        ffmpeg_hint = "winget install Gyan.FFmpeg"
+    elif sys.platform == "darwin":
+        ffmpeg_hint = "brew install ffmpeg"
+    else:
+        ffmpeg_hint = "sudo apt-get install -y ffmpeg"
+
+    # Check ONNX Runtime providers without importing PyTorch
+    ort_providers: List[str] = []
+    ort_version: Optional[str] = None
+    try:
+        import onnxruntime as ort
+        ort_version = getattr(ort, "__version__", None)
+        ort_providers = list(ort.get_available_providers())
+    except Exception:
+        pass
+
+    # Check native Rust PyO3 extension (_imgstd_rs) and vidstd-fast CLI binary
+    rust_ext_ok = False
+    try:
+        importlib.import_module("_imgstd_rs")
+        rust_ext_ok = True
+    except Exception:
+        rust_ext_ok = False
+
+    bin_name = "vidstd-fast.exe" if sys.platform == "win32" else "vidstd-fast"
+    repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    candidate_bins = [
+        shutil.which(bin_name),
+        os.path.join(repo_root, "rust", "target", "release", bin_name),
+        os.path.join(weights_root, bin_name),
+    ]
+    vidstd_fast_path = next((p for p in candidate_bins if p and os.path.isfile(p)), None)
+
+    manifest = load_pinned_onnx_manifest() or {}
+    manifest_files = list((manifest.get("files") or {}).keys())
+    cached_manifest_files = [
+        rel for rel in manifest_files if os.path.isfile(os.path.join(weights_root, rel))
+    ]
+    missing_manifest_files = [
+        rel for rel in manifest_files if rel not in cached_manifest_files
+    ]
+
+    cfg = load_settings()
+    hw = detect_hardware_profile()
+
+    return {
+        "python_version": platform.python_version(),
+        "platform": sys.platform,
+        "weights_root": weights_root,
+        "ffmpeg": {
+            "available": bool(ffmpeg_path),
+            "path": ffmpeg_path,
+            "install_hint": None if ffmpeg_path else ffmpeg_hint,
+        },
+        "onnxruntime": {
+            "available": bool(ort_version),
+            "version": ort_version,
+            "providers": ort_providers,
+            "cuda_enabled": "CUDAExecutionProvider" in ort_providers,
+        },
+        "rust_acceleration": {
+            "pyo3_extension": rust_ext_ok,
+            "vidstd_fast_cli": vidstd_fast_path,
+        },
+        "weights_cache": {
+            "pinned_manifest_total": len(manifest_files),
+            "cached_count": len(cached_manifest_files),
+            "missing_files": missing_manifest_files,
+            "active_scene_model": cfg.get("scene_model", "mobileclip2-s0"),
+            "active_scene_cached": is_model_downloaded_locally(cfg.get("scene_model", "mobileclip2-s0")),
+        },
+        "hardware": hw,
+    }

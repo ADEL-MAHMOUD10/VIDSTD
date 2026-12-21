@@ -858,3 +858,96 @@ class TestSecurityReviewHardening:
 
         req_core = open(os.path.join(os.path.dirname(os.path.dirname(__file__)), "requirements-core.txt"), "r", encoding="utf-8").read()
         assert "torch" not in req_core and "ultralytics" not in req_core and "av>=" not in req_core
+
+    def test_multi_frame_motion_and_audio_peak_analysis(self, monkeypatch, tmp_path):
+        from imgstd_project.core import video_codec as vc_mod
+        from imgstd_project.core import scene_clip as sc_mod
+
+        analyzed_lumas = []
+
+        class MockClipAnalyzer:
+            def analyze(self, frame):
+                luma = int(np.mean(frame))
+                analyzed_lumas.append(luma)
+                if luma in (50, 90, 130, 170, 210):
+                    return {
+                        "event": "explosion or fiery blast" if luma >= 130 else "rapid running or chase",
+                        "event_sim": 0.30,
+                        "event_calm_sim": 0.18,
+                    }
+                return {"event": "calm", "event_sim": 0.20, "event_calm_sim": 0.25}
+
+        monkeypatch.setattr(sc_mod, "get_mobileclip_analyzer", lambda model_name=None: MockClipAnalyzer())
+        monkeypatch.setattr(vc_mod, "get_mobileclip_analyzer", lambda model_name=None: MockClipAnalyzer())
+
+        # Create 6s @ 2 FPS = 12 frames with distinct high-MAD jumps below CUT threshold (<120)
+        frames = [np.full((64, 64, 3), val, dtype=np.uint8) for val in (10, 50, 52, 90, 92, 130, 132, 170, 172, 210, 212, 214)]
+        dummy_mp4 = tmp_path / "dummy.mp4"
+        dummy_mp4.write_bytes(b"fake")
+
+        codec = vc_mod.VideoEncoder(
+            cut_threshold=120.0,
+            semantic_only=True,
+            sample_fps=2.0,
+            enable_smolvlm2=False,
+            enable_audio=True,
+        )
+
+        # Mock PANNs audio track returning peak matching later frame (~4.5s)
+        monkeypatch.setattr(
+            "imgstd_project.core.audio_panns.analyze_audio_track",
+            lambda _p: {
+                "has_audio": True,
+                "duration_sec": 6.0,
+                "decoded_windows": [],
+                "peak_times": [4.5],
+            },
+        )
+        monkeypatch.setattr(
+            "imgstd_project.core.audio_panns.aggregate_audio_for_scenes",
+            lambda track, scenes, fps: {"has_audio": False, "scene_audio": {}, "audio_events": []},
+        )
+        monkeypatch.setattr(
+            vc_mod.FastMediaReader,
+            "stream_video",
+            staticmethod(
+                lambda *args, **kwargs: {
+                    "frames": frames,
+                    "fps": 2.0,
+                    "estimated_frames": len(frames),
+                    "width": 64,
+                    "height": 64,
+                    "channels": 3,
+                    "has_audio": True,
+                }
+            ),
+        )
+
+        code, _ = codec.encode(str(dummy_mp4))
+        insp = inspect_vidstd(code)
+        ctx = insp["scenes"][0]["context"]
+        # Top-3 motion peak frames analyzed (instead of only 1) AND up to 3 Peak markers surfaced
+        assert len(analyzed_lumas) >= 3
+        assert ctx.count("[Peak @") == 3
+
+    def test_doctor_report_and_cli_json(self):
+        import json
+        import subprocess
+        import sys
+        from imgstd_project.core.config import collect_doctor_report
+
+        rep = collect_doctor_report()
+        for key in ("python_version", "platform", "weights_root", "ffmpeg", "onnxruntime", "rust_acceleration", "weights_cache", "hardware"):
+            assert key in rep
+        assert isinstance(rep["ffmpeg"]["available"], bool)
+        assert isinstance(rep["onnxruntime"]["providers"], list)
+
+        res = subprocess.run(
+            [sys.executable, "-m", "imgstd_project.cli", "doctor", "--json"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        parsed = json.loads(res.stdout)
+        assert parsed["python_version"] == rep["python_version"]
+        assert "weights_cache" in parsed
