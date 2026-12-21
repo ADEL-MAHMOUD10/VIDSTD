@@ -411,8 +411,8 @@ ONNX_RELEASE_BUNDLE_URL = os.environ.get("IMGSTD_ONNX_RELEASE_URL") or _default_
 
 def get_ort_providers() -> List[str]:
     """
-    Returns preferred ONNXRuntime execution providers (`CUDAExecutionProvider` on GPU hosts
-    like Google Colab T4/A100 when `onnxruntime-gpu` is installed, falling back to CPU).
+    Returns preferred ONNXRuntime execution providers (`CUDAExecutionProvider` on NVIDIA CUDA hosts,
+    `DmlExecutionProvider` on Windows DirectML hosts, falling back to `CPUExecutionProvider`).
     """
     if os.environ.get("IMGSTD_ORT_CPU_ONLY", "").strip().lower() in ("1", "true", "yes"):
         return ["CPUExecutionProvider"]
@@ -421,9 +421,49 @@ def get_ort_providers() -> List[str]:
         avail = set(ort.get_available_providers())
         if "CUDAExecutionProvider" in avail:
             return ["CUDAExecutionProvider", "CPUExecutionProvider"]
+        if "DmlExecutionProvider" in avail:
+            return ["DmlExecutionProvider", "CPUExecutionProvider"]
     except Exception:
         pass
     return ["CPUExecutionProvider"]
+
+
+def install_gpu_ort_runtime(quiet: bool = False) -> Dict[str, Any]:
+    """
+    Replaces CPU-only `onnxruntime` with `onnxruntime-gpu` when CUDAExecutionProvider
+    is missing on an NVIDIA GPU host.
+    """
+    import importlib
+    import shutil
+    import subprocess
+    import sys
+
+    try:
+        import onnxruntime as ort
+        if "CUDAExecutionProvider" in set(ort.get_available_providers()):
+            return {"status": "already_enabled", "provider": "CUDAExecutionProvider"}
+    except Exception:
+        pass
+
+    uv_exe = shutil.which("uv")
+    if uv_exe:
+        uninst_cmd = [uv_exe, "pip", "uninstall", "--python", sys.executable, "onnxruntime"]
+        inst_cmd = [uv_exe, "pip", "install", "--python", sys.executable, "--upgrade", "onnxruntime-gpu>=1.18.0"]
+    else:
+        uninst_cmd = [sys.executable, "-m", "pip", "uninstall", "-y", "onnxruntime"]
+        inst_cmd = [sys.executable, "-m", "pip", "install", "--upgrade", "onnxruntime-gpu>=1.18.0"]
+
+    if not quiet:
+        print("[*] NVIDIA GPU detected — switching ONNX Runtime to `onnxruntime-gpu`...")
+    subprocess.run(uninst_cmd, check=False, capture_output=quiet)
+    res = subprocess.run(inst_cmd, check=False, capture_output=quiet)
+    if res.returncode != 0:
+        return {
+            "status": "failed",
+            "error": f"onnxruntime-gpu install exited with {res.returncode}",
+        }
+    importlib.invalidate_caches()
+    return {"status": "installed", "package": "onnxruntime-gpu>=1.18.0"}
 
 
 def create_ort_session(model_path: str, sess_options: Any = None):
@@ -945,6 +985,9 @@ def collect_doctor_report() -> Dict[str, Any]:
 
     cfg = load_settings()
     hw = detect_hardware_profile()
+    gpu_ort_hint = None
+    if hw["has_cuda"] and "CUDAExecutionProvider" not in ort_providers and "DmlExecutionProvider" not in ort_providers:
+        gpu_ort_hint = "NVIDIA GPU detected, but ONNX Runtime is CPU-only -> run `vidstd setup --gpu`"
 
     return {
         "python_version": platform.python_version(),
@@ -960,6 +1003,8 @@ def collect_doctor_report() -> Dict[str, Any]:
             "version": ort_version,
             "providers": ort_providers,
             "cuda_enabled": "CUDAExecutionProvider" in ort_providers,
+            "gpu_enabled": ("CUDAExecutionProvider" in ort_providers) or ("DmlExecutionProvider" in ort_providers),
+            "gpu_ort_hint": gpu_ort_hint,
         },
         "rust_acceleration": {
             "pyo3_extension": rust_ext_ok,

@@ -1027,3 +1027,32 @@ class TestSecurityReviewHardening:
         assert len(calls) == 2
         assert "--no-deps" in calls[0]
         assert "--reinstall-package" in calls[0]
+
+    def test_gpu_ort_providers_and_install_switch(self, monkeypatch):
+        import shutil
+        import subprocess
+        import onnxruntime as ort
+        from imgstd_project.core import config as cfg_mod
+
+        monkeypatch.delenv("IMGSTD_ORT_CPU_ONLY", raising=False)
+        monkeypatch.setattr(ort, "get_available_providers", lambda: ["DmlExecutionProvider", "CPUExecutionProvider"])
+        assert cfg_mod.get_ort_providers() == ["DmlExecutionProvider", "CPUExecutionProvider"]
+
+        monkeypatch.setattr(ort, "get_available_providers", lambda: ["CPUExecutionProvider"])
+        monkeypatch.setattr(shutil, "which", lambda name: "uv" if name == "uv" else None)
+
+        cmds = []
+
+        class FakeProc:
+            returncode = 0
+
+        def fake_run(cmd, **kwargs):
+            cmds.append(cmd)
+            return FakeProc()
+
+        monkeypatch.setattr(subprocess, "run", fake_run)
+        res = cfg_mod.install_gpu_ort_runtime(quiet=True)
+        assert res["status"] == "installed"
+        assert len(cmds) == 2
+        assert "uninstall" in cmds[0] and "onnxruntime" in cmds[0]
+        assert "onnxruntime-gpu>=1.18.0" in cmds[1]

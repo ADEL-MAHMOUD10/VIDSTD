@@ -395,6 +395,8 @@ def cmd_setup(args):
         download_base_vision_models,
         download_model_weights,
         get_model_catalog,
+        detect_hardware_profile,
+        install_gpu_ort_runtime,
     )
 
     updates = {}
@@ -405,6 +407,13 @@ def cmd_setup(args):
     cfg = save_settings(updates) if updates else load_settings()
 
     quiet = getattr(args, "json", False)
+    gpu_ort_res = None
+    want_gpu = bool(getattr(args, "gpu", False)) or (
+        not bool(getattr(args, "cpu_only", False)) and detect_hardware_profile().get("has_cuda", False)
+    )
+    if want_gpu:
+        gpu_ort_res = install_gpu_ort_runtime(quiet=quiet)
+
     base_res = download_base_vision_models(quiet=quiet)
     scene_res = download_model_weights(cfg["scene_model"], quiet=quiet, auto_install_deps=True)
     dl_list = [scene_res]
@@ -497,6 +506,8 @@ def cmd_doctor(args):
     if ort["available"]:
         provs = ", ".join(ort["providers"]) or "none"
         print(f"  - ONNX Runtime:     {ort['version']} (providers: {provs})")
+        if ort.get("gpu_ort_hint"):
+            print(f"  - GPU Tip:          {ort['gpu_ort_hint']}")
     else:
         print("  - ONNX Runtime:     MISSING -> pip install onnxruntime")
 
@@ -630,6 +641,9 @@ def main():
     p_setup = subparsers.add_parser("setup", help="Initialize and download base vision models (YOLO11n-seg, YOLO-World, RapidOCR) and chosen scene model")
     p_setup.add_argument("--model", help="Also select & download a MobileCLIP2 model (default: current active model)", default=None)
     p_setup.add_argument("--smolvlm2", help="Also enable and download SmolVLM2-500M-Video-Instruct (~1 GB)", action="store_true")
+    setup_ort_grp = p_setup.add_mutually_exclusive_group()
+    setup_ort_grp.add_argument("--gpu", help="Switch ONNX Runtime to onnxruntime-gpu for NVIDIA CUDA acceleration", action="store_true")
+    setup_ort_grp.add_argument("--cpu-only", help="Keep CPU-only onnxruntime even if an NVIDIA GPU is present", action="store_true")
     p_setup.add_argument("--json", help="Output setup result as JSON", action="store_true")
     p_setup.set_defaults(func=cmd_setup)
 

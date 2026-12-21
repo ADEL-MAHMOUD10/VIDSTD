@@ -40,6 +40,18 @@ if (-not (Test-Path $VidstdBin)) {
     throw "vidstd executable not found at $VidstdBin after installation."
 }
 
+if ((Get-Command nvidia-smi -ErrorAction SilentlyContinue) -and ($env:IMGSTD_ORT_CPU_ONLY -ne "1")) {
+    $ToolDir = (uv tool dir 2>$null | Select-Object -First 1)
+    if ($ToolDir) {
+        $ToolPy = Join-Path $ToolDir "imgstd\Scripts\python.exe"
+        if (Test-Path $ToolPy) {
+            Write-Host "[*] NVIDIA GPU detected - enabling onnxruntime-gpu..." -ForegroundColor Cyan
+            & uv pip uninstall --python $ToolPy onnxruntime *>$null
+            & uv pip install --python $ToolPy --upgrade "onnxruntime-gpu>=1.18.0"
+        }
+    }
+}
+
 Write-Host "[*] Running initial model setup and environment doctor..." -ForegroundColor Cyan
 & $VidstdBin setup
 if ($LASTEXITCODE -ne 0) {
