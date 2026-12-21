@@ -1,34 +1,41 @@
-param(
+﻿param(
     [switch]$Full,
-    [string]$RepoUrl = "https://github.com/ADEL-MAHMOUD10/VIDSTD.git"
+    [string]$ArchiveUrl = "https://github.com/ADEL-MAHMOUD10/VIDSTD/archive/refs/heads/main.zip"
 )
 
 $ErrorActionPreference = "Stop"
-$PkgSpec = if ($Full) { "imgstd[full] @ git+$RepoUrl" } else { "git+$RepoUrl" }
+$PkgSpec = if ($Full) { "imgstd[full] @ $ArchiveUrl" } else { $ArchiveUrl }
 
 Write-Host "[*] Installing IMGSTD / VIDSTD..." -ForegroundColor Cyan
 
-if (Get-Command uv -ErrorAction SilentlyContinue) {
-    uv tool install --force $PkgSpec
-    $VidstdBin = (Get-Command vidstd -ErrorAction SilentlyContinue).Source
-    if (-not $VidstdBin) { $VidstdBin = "vidstd" }
-} else {
-    $InstallHome = Join-Path $env:USERPROFILE ".imgstd"
-    $VenvDir = Join-Path $InstallHome "venv"
-    $PythonBin = if (Get-Command py -ErrorAction SilentlyContinue) { "py" } else { "python" }
+# Ensure uv is installed (uv bootstraps Python automatically with zero prerequisites, no git/Python needed)
+if (-not (Get-Command uv -ErrorAction SilentlyContinue)) {
+    Write-Host "[*] 'uv' not found — installing uv (handles Python & isolated CLI automatically)..." -ForegroundColor Cyan
+    Invoke-RestMethod "https://astral.sh/uv/install.ps1" | Invoke-Expression
+    $env:Path = "$env:USERPROFILE\.local\bin;$env:USERPROFILE\.cargo\bin;$env:Path"
+}
 
-    & $PythonBin -m venv $VenvDir
-    $VenvPy = Join-Path $VenvDir "Scripts\python.exe"
-    $VidstdBin = Join-Path $VenvDir "Scripts\vidstd.exe"
+if (-not (Get-Command uv -ErrorAction SilentlyContinue)) {
+    throw "Failed to locate 'uv' after installation. Please restart PowerShell or install Python 3.10+ from https://www.python.org/downloads/."
+}
 
-    & $VenvPy -m pip install --upgrade pip
-    & $VenvPy -m pip install $PkgSpec
+uv tool install --force --python 3.12 $PkgSpec
+uv tool update-shell 2>$null | Out-Null
 
-    Write-Host "[i] Installed into $VenvDir\Scripts (add it to PATH to run 'vidstd' globally)." -ForegroundColor Yellow
+$LocalBin = Join-Path $env:USERPROFILE ".local\bin"
+if (Test-Path $LocalBin) {
+    $env:Path = "$LocalBin;$env:Path"
+}
+
+$VidstdCmd = Get-Command vidstd -ErrorAction SilentlyContinue
+$VidstdBin = if ($VidstdCmd) { $VidstdCmd.Source } else { Join-Path $LocalBin "vidstd.exe" }
+
+if (-not (Test-Path $VidstdBin)) {
+    throw "vidstd executable not found at $VidstdBin after installation."
 }
 
 Write-Host "[*] Running initial model setup & environment doctor..." -ForegroundColor Cyan
 & $VidstdBin setup
 & $VidstdBin doctor
 
-Write-Host "[+] Done! Run 'vidstd --help' to get started." -ForegroundColor Green
+Write-Host "[+] Done! Open a new terminal (or run '$VidstdBin --help') to get started." -ForegroundColor Green

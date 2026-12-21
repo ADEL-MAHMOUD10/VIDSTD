@@ -1,34 +1,24 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-REPO_URL="${VIDSTD_REPO_URL:-https://github.com/ADEL-MAHMOUD10/VIDSTD.git}"
+ARCHIVE_URL="${VIDSTD_ARCHIVE_URL:-https://github.com/ADEL-MAHMOUD10/VIDSTD/archive/refs/heads/main.zip}"
 EXTRAS="${1:-}"
-PKG_SPEC="git+${REPO_URL}"
+PKG_SPEC="${ARCHIVE_URL}"
 if [[ "${EXTRAS}" == "--full" ]]; then
-  PKG_SPEC="imgstd[full] @ git+${REPO_URL}"
+  PKG_SPEC="imgstd[full] @ ${ARCHIVE_URL}"
 fi
 
 echo "[*] Installing IMGSTD / VIDSTD..."
-if command -v uv >/dev/null 2>&1; then
-  uv tool install --force "${PKG_SPEC}"
-  VIDSTD_BIN="$(command -v vidstd || echo "${HOME}/.local/bin/vidstd")"
-else
-  INSTALL_HOME="${HOME}/.imgstd"
-  VENV_DIR="${INSTALL_HOME}/venv"
-  PYTHON_BIN="${PYTHON_BIN:-python3}"
-  if ! command -v "${PYTHON_BIN}" >/dev/null 2>&1; then
-    PYTHON_BIN="python"
-  fi
-  "${PYTHON_BIN}" -m venv "${VENV_DIR}"
-  "${VENV_DIR}/bin/python" -m pip install --upgrade pip
-  "${VENV_DIR}/bin/python" -m pip install "${PKG_SPEC}"
-
-  mkdir -p "${HOME}/.local/bin"
-  ln -sf "${VENV_DIR}/bin/vidstd" "${HOME}/.local/bin/vidstd"
-  ln -sf "${VENV_DIR}/bin/imgstd" "${HOME}/.local/bin/imgstd"
-  ln -sf "${VENV_DIR}/bin/imgstd-mcp" "${HOME}/.local/bin/imgstd-mcp"
-  VIDSTD_BIN="${VENV_DIR}/bin/vidstd"
+if ! command -v uv >/dev/null 2>&1; then
+  echo "[*] 'uv' not found — installing uv (handles Python & isolated CLI automatically)..."
+  curl -LsSf https://astral.sh/uv/install.sh | sh
+  export PATH="${HOME}/.local/bin:${HOME}/.cargo/bin:${PATH}"
 fi
+
+uv tool install --force --python 3.12 "${PKG_SPEC}"
+uv tool update-shell >/dev/null 2>&1 || true
+
+VIDSTD_BIN="$(command -v vidstd || echo "${HOME}/.local/bin/vidstd")"
 
 echo "[*] Running initial model setup & environment doctor..."
 "${VIDSTD_BIN}" setup
