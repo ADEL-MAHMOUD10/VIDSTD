@@ -406,10 +406,10 @@ def cmd_setup(args):
 
     quiet = getattr(args, "json", False)
     base_res = download_base_vision_models(quiet=quiet)
-    scene_res = download_model_weights(cfg["scene_model"], quiet=quiet)
+    scene_res = download_model_weights(cfg["scene_model"], quiet=quiet, auto_install_deps=True)
     dl_list = [scene_res]
     if cfg.get("enable_smolvlm2"):
-        dl_list.append(download_model_weights("smolvlm2", quiet=quiet))
+        dl_list.append(download_model_weights("smolvlm2", quiet=quiet, auto_install_deps=True))
     try:
         from imgstd_project.core.audio_panns import ensure_panns_assets
         panns_onnx, _ = ensure_panns_assets(quiet=quiet)
@@ -525,9 +525,9 @@ def cmd_config(args):
         if not getattr(args, "no_download", False):
             try:
                 if "scene_model" in updates:
-                    dl_results.append(download_model_weights(cfg["scene_model"], quiet=quiet))
+                    dl_results.append(download_model_weights(cfg["scene_model"], quiet=quiet, auto_install_deps=True))
                 if updates.get("enable_smolvlm2") is True:
-                    dl_results.append(download_model_weights("smolvlm2", quiet=quiet))
+                    dl_results.append(download_model_weights("smolvlm2", quiet=quiet, auto_install_deps=True))
             except Exception:
                 save_settings(prev_cfg)
                 raise

@@ -239,7 +239,47 @@ def is_model_downloaded_locally(model_id: str) -> bool:
     return False
 
 
-def download_model_weights(model_id: str, quiet: bool = False) -> Dict[str, Any]:
+VISION_EXTRA_PACKAGES = [
+    "torch>=2.2.0",
+    "open_clip_torch>=2.24.0",
+    "timm>=1.0.0",
+    "safetensors>=0.4.0",
+    "huggingface_hub>=0.25.0",
+    "onnx>=1.16.0,<1.19.0",
+]
+
+NEURAL_EXTRA_PACKAGES = [
+    "transformers>=4.45.0",
+    "accelerate>=0.30.0",
+    "huggingface_hub>=0.25.0",
+]
+
+
+def _auto_install_python_deps(packages: List[str], quiet: bool = False) -> None:
+    """Installs missing optional Python packages into the active interpreter (prefers `uv pip` for uv-tool venvs)."""
+    import importlib
+    import shutil
+    import subprocess
+    import sys
+
+    uv_exe = shutil.which("uv")
+    if uv_exe:
+        cmd = [uv_exe, "pip", "install", "--python", sys.executable, *packages]
+    else:
+        cmd = [sys.executable, "-m", "pip", "install", *packages]
+
+    if not quiet:
+        print(f"[*] Installing missing optional dependencies ({', '.join(packages)})...")
+    res = subprocess.run(cmd, check=False)
+    if res.returncode != 0:
+        raise RuntimeError(
+            f"Automatic dependency installation failed (exit {res.returncode}). "
+            f"Try running manually: {' '.join(cmd)}"
+        )
+    importlib.invalidate_caches()
+
+
+def download_model_weights(model_id: str, quiet: bool = False, auto_install_deps: bool = False) -> Dict[str, Any]:
     """
     Downloads and caches weights for a selected model ('mobileclip2-*' or 'smolvlm2')
     so switching models in settings automatically makes them ready on any cloned machine.
@@ -253,10 +293,14 @@ def download_model_weights(model_id: str, quiet: bool = False) -> Dict[str, Any]
         try:
             from huggingface_hub import snapshot_download
         except ImportError as exc:
-            raise RuntimeError(
-                "SmolVLM2 requires 'huggingface_hub', 'transformers', and 'accelerate'. "
-                "Install with: pip install -e \".[neural]\" (or pip install transformers huggingface_hub accelerate)."
-            ) from exc
+            if auto_install_deps:
+                _auto_install_python_deps(NEURAL_EXTRA_PACKAGES, quiet=quiet)
+                from huggingface_hub import snapshot_download
+            else:
+                raise RuntimeError(
+                    "SmolVLM2 requires 'huggingface_hub', 'transformers', and 'accelerate'. "
+                    "Install with: pip install -e \".[neural]\" (or pip install transformers huggingface_hub accelerate)."
+                ) from exc
 
         target_dir = os.path.join(get_weights_root(), "SmolVLM2-500M-Video-Instruct")
         os.makedirs(target_dir, exist_ok=True)
@@ -292,18 +336,25 @@ def download_model_weights(model_id: str, quiet: bool = False) -> Dict[str, Any]
 
     ok = analyzer._ensure_loaded()
     if not ok:
+        missing_vision = False
         try:
             import open_clip  # noqa: F401
-        except ImportError as exc:
+        except ImportError:
+            missing_vision = True
+
+        if missing_vision and auto_install_deps:
+            _auto_install_python_deps(VISION_EXTRA_PACKAGES, quiet=quiet)
+            ok = analyzer._ensure_loaded()
+
+        if not ok:
+            if missing_vision and not auto_install_deps:
+                raise RuntimeError(
+                    f"'{canon_id}' is not bundled in the core Pure-ONNX release and requires the optional [vision] stack "
+                    f"(torch + open_clip_torch) to download & export. Install with `[full]` or keep using 'mobileclip2-s0'."
+                )
             raise RuntimeError(
-                f"'{canon_id}' is not bundled in the core Pure-ONNX release and requires the optional [vision] stack "
-                f"(torch + open_clip_torch) to download & export. Install with `[full]` (e.g. "
-                f"`$env:VIDSTD_FULL='1'; irm ... | iex` or `pip install \"imgstd[vision] @ ...\"`), "
-                f"or keep using the Pure-ONNX 'mobileclip2-s0'."
-            ) from exc
-        raise RuntimeError(
-            f"Failed to download/initialize '{canon_id}'. Check internet connection and open_clip_torch installation."
-        )
+                f"Failed to download/initialize '{canon_id}'. Check internet connection and open_clip_torch installation."
+            )
     elapsed = round((time.perf_counter() - t0) * 1000.0, 1)
     if not quiet:
         print(f"[+] '{canon_id}' is ready ({elapsed} ms).")

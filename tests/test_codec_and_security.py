@@ -959,3 +959,45 @@ class TestSecurityReviewHardening:
             check=True,
         )
         assert "Weights Root:" in res_txt.stdout
+
+    def test_auto_install_deps_triggered_when_vision_missing(self, monkeypatch, tmp_path):
+        import builtins
+        from imgstd_project.core import config as cfg_mod
+        from imgstd_project.core import scene_clip as sc_mod
+
+        monkeypatch.setenv("IMGSTD_WEIGHTS_DIR", str(tmp_path))
+        installed_batches = []
+        monkeypatch.setattr(
+            cfg_mod,
+            "_auto_install_python_deps",
+            lambda pkgs, quiet=False: installed_batches.append(list(pkgs)),
+        )
+
+        calls = {"n": 0}
+
+        class DummyAnalyzer:
+            def _load_prompt_bank_only(self, _p):
+                return False
+
+            def _ensure_loaded(self):
+                calls["n"] += 1
+                return calls["n"] >= 2
+
+            def _get_cache_dir(self):
+                return str(tmp_path)
+
+        monkeypatch.setattr(sc_mod, "get_mobileclip_analyzer", lambda _m: DummyAnalyzer())
+
+        real_import = builtins.__import__
+
+        def fake_import(name, *args, **kwargs):
+            if name == "open_clip":
+                raise ImportError("No module named 'open_clip'")
+            return real_import(name, *args, **kwargs)
+
+        monkeypatch.setattr(builtins, "__import__", fake_import)
+
+        res = cfg_mod.download_model_weights("mobileclip2-b", quiet=True, auto_install_deps=True)
+        assert res["status"] == "downloaded"
+        assert len(installed_batches) == 1
+        assert installed_batches[0] == cfg_mod.VISION_EXTRA_PACKAGES
