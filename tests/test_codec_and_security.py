@@ -951,3 +951,11 @@ class TestSecurityReviewHardening:
         parsed = json.loads(res.stdout)
         assert parsed["python_version"] == rep["python_version"]
         assert "weights_cache" in parsed
+
+        res_txt = subprocess.run(
+            [sys.executable, "-m", "imgstd_project.cli", "doctor"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert "Weights Root:" in res_txt.stdout

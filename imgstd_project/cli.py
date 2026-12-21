@@ -475,7 +475,7 @@ def cmd_doctor(args):
     print(f"  - Rust CLI (vidstd-fast): {rs['vidstd_fast_cli'] or 'not found on PATH (optional)'}")
 
     wc = rep["weights_cache"]
-    print(f"  - Weights Root:     {wc['weights_root']}")
+    print(f"  - Weights Root:     {rep['weights_root']}")
     print(
         f"  - Core ONNX Cache:  {wc['cached_count']}/{wc['pinned_manifest_total']} files"
         + (" (run `vidstd setup`)" if wc["missing_files"] else " (ready)")
