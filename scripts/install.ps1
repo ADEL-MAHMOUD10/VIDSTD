@@ -20,8 +20,13 @@ if (-not (Get-Command uv -ErrorAction SilentlyContinue)) {
     throw "Failed to locate 'uv' after installation. Please restart PowerShell and re-run."
 }
 
+# In PowerShell 5.1, native tools writing progress/info to stderr trigger NativeCommandError under 'Stop'
+$ErrorActionPreference = "Continue"
 & uv tool install --force --python 3.12 $PkgSpec
-& uv tool update-shell 2>$null | Out-Null
+if ($LASTEXITCODE -ne 0) {
+    throw "uv tool install failed with exit code $LASTEXITCODE."
+}
+& uv tool update-shell *>$null
 
 $LocalBin = Join-Path $env:USERPROFILE ".local\bin"
 if (Test-Path $LocalBin) {
@@ -37,6 +42,12 @@ if (-not (Test-Path $VidstdBin)) {
 
 Write-Host "[*] Running initial model setup and environment doctor..." -ForegroundColor Cyan
 & $VidstdBin setup
+if ($LASTEXITCODE -ne 0) {
+    throw "vidstd setup failed with exit code $LASTEXITCODE."
+}
 & $VidstdBin doctor
+if ($LASTEXITCODE -ne 0) {
+    throw "vidstd doctor failed with exit code $LASTEXITCODE."
+}
 
 Write-Host "[+] Done! Open a new terminal (or run '$VidstdBin --help') to get started." -ForegroundColor Green
