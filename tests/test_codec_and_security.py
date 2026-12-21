@@ -1049,12 +1049,14 @@ class TestSecurityReviewHardening:
 
         def fake_run(cmd, **kwargs):
             cmds.append(cmd)
+            if "-c" in cmd:
+                return FakeProc()
             return FakeProc()
 
         monkeypatch.setattr(subprocess, "run", fake_run)
         res = cfg_mod.install_gpu_ort_runtime(quiet=True, vendor="nvidia")
         assert res["status"] == "installed"
-        assert len(cmds) == 2
+        assert len(cmds) == (3 if sys.platform == "win32" else 2)
         assert "uninstall" in cmds[0] and "onnxruntime" in cmds[0]
         assert "onnxruntime-gpu>=1.18.0" in cmds[1]
 

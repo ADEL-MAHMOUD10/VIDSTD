@@ -408,6 +408,8 @@ def cmd_setup(args):
     cfg = save_settings(updates) if updates else load_settings()
 
     quiet = getattr(args, "json", False)
+    base_res = download_base_vision_models(quiet=quiet)
+
     gpu_ort_res = None
     gpu_vendor = detect_gpu_vendor()
     want_gpu = bool(getattr(args, "gpu", False)) or (
@@ -416,8 +418,6 @@ def cmd_setup(args):
     )
     if want_gpu:
         gpu_ort_res = install_gpu_ort_runtime(quiet=quiet, vendor=gpu_vendor)
-
-    base_res = download_base_vision_models(quiet=quiet)
     scene_res = download_model_weights(cfg["scene_model"], quiet=quiet, auto_install_deps=True)
     dl_list = [scene_res]
     if cfg.get("enable_smolvlm2"):
