@@ -89,6 +89,9 @@ pip install "git+https://github.com/ADEL-MAHMOUD10/VIDSTD.git"
 # Download & SHA-256 verify Pure-ONNX core vision + audio models, then check environment:
 vidstd setup
 vidstd doctor
+
+# Update to the latest version anytime without re-downloading weights or heavy packages:
+vidstd update
 ```
 
 **Docker (with `ffmpeg` preinstalled for CLI or MCP):**

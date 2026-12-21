@@ -446,6 +446,36 @@ def cmd_setup(args):
     print("    - Run `vidstd doctor` anytime to verify environment & acceleration status.")
 
 
+def cmd_update(args):
+    """Upgrades the installed imgstd/vidstd package from GitHub without re-downloading weights or heavy dependencies."""
+    import shutil
+    import subprocess
+
+    archive_url = getattr(args, "url", None) or "https://github.com/ADEL-MAHMOUD10/VIDSTD/archive/refs/heads/main.zip"
+    with_deps = bool(getattr(args, "with_deps", False))
+    uv_exe = shutil.which("uv")
+
+    if uv_exe:
+        cmd = [uv_exe, "pip", "install", "--python", sys.executable, "--upgrade"]
+        if not with_deps:
+            cmd.append("--no-deps")
+        cmd.extend(["--reinstall-package", "imgstd", archive_url])
+    else:
+        cmd = [sys.executable, "-m", "pip", "install", "--upgrade", "--force-reinstall"]
+        if not with_deps:
+            cmd.append("--no-deps")
+        cmd.append(archive_url)
+
+    print(f"[*] Updating IMGSTD / VIDSTD from {archive_url}...")
+    res = subprocess.run(cmd, check=False)
+    if res.returncode != 0:
+        raise RuntimeError(f"Update failed (exit {res.returncode}).")
+
+    ver_res = subprocess.run([sys.executable, "-m", "imgstd_project.cli", "--version"], capture_output=True, text=True)
+    ver_str = (ver_res.stdout or ver_res.stderr).strip() or __version__
+    print(f"[+] Updated successfully ({ver_str}). Local weights & settings were preserved.")
+
+
 def cmd_doctor(args):
     from imgstd_project.core.config import collect_doctor_report
 
@@ -607,6 +637,12 @@ def main():
     p_doc = subparsers.add_parser("doctor", help="Check Python, ffmpeg, ONNX Runtime, Rust acceleration, and cached weights")
     p_doc.add_argument("--json", help="Output diagnostics as JSON", action="store_true")
     p_doc.set_defaults(func=cmd_doctor)
+
+    # Update command (fast code-only upgrade from GitHub without re-downloading weights/heavy deps)
+    p_upd = subparsers.add_parser("update", help="Update IMGSTD/VIDSTD code from GitHub without re-downloading weights or heavy dependencies")
+    p_upd.add_argument("--with-deps", help="Also resolve/upgrade Python dependencies if pyproject.toml changed", action="store_true")
+    p_upd.add_argument("--url", help="Override source archive or git URL", default=None)
+    p_upd.set_defaults(func=cmd_update)
 
     # Models catalog command
     p_models = subparsers.add_parser("models", help="List available MobileCLIP2 & SmolVLM2 models with hardware tiers and tips")

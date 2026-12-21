@@ -1001,3 +1001,29 @@ class TestSecurityReviewHardening:
         assert res["status"] == "downloaded"
         assert len(installed_batches) == 1
         assert installed_batches[0] == cfg_mod.VISION_EXTRA_PACKAGES
+
+    def test_vidstd_update_command_uses_no_deps_upgrade(self, monkeypatch):
+        import argparse
+        import shutil
+        import subprocess
+        from imgstd_project import cli as cli_mod
+
+        calls = []
+
+        class FakeProc:
+            def __init__(self, rc=0, stdout="IMGSTD/VIDSTD 1.0.0\n"):
+                self.returncode = rc
+                self.stdout = stdout
+                self.stderr = ""
+
+        monkeypatch.setattr(shutil, "which", lambda name: "uv" if name == "uv" else None)
+
+        def fake_run(cmd, **kwargs):
+            calls.append(cmd)
+            return FakeProc()
+
+        monkeypatch.setattr(subprocess, "run", fake_run)
+        cli_mod.cmd_update(argparse.Namespace(with_deps=False, url=None))
+        assert len(calls) == 2
+        assert "--no-deps" in calls[0]
+        assert "--reinstall-package" in calls[0]
