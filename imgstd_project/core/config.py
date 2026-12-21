@@ -412,7 +412,8 @@ ONNX_RELEASE_BUNDLE_URL = os.environ.get("IMGSTD_ONNX_RELEASE_URL") or _default_
 def get_ort_providers() -> List[str]:
     """
     Returns preferred ONNXRuntime execution providers (`CUDAExecutionProvider` on NVIDIA CUDA hosts,
-    `DmlExecutionProvider` on Windows DirectML hosts, falling back to `CPUExecutionProvider`).
+    `ROCMExecutionProvider` on Linux AMD ROCm hosts, `DmlExecutionProvider` on Windows DirectML hosts
+    such as AMD Radeon / Intel Arc, falling back to `CPUExecutionProvider`).
     """
     if os.environ.get("IMGSTD_ORT_CPU_ONLY", "").strip().lower() in ("1", "true", "yes"):
         return ["CPUExecutionProvider"]
@@ -421,6 +422,8 @@ def get_ort_providers() -> List[str]:
         avail = set(ort.get_available_providers())
         if "CUDAExecutionProvider" in avail:
             return ["CUDAExecutionProvider", "CPUExecutionProvider"]
+        if "ROCMExecutionProvider" in avail:
+            return ["ROCMExecutionProvider", "CPUExecutionProvider"]
         if "DmlExecutionProvider" in avail:
             return ["DmlExecutionProvider", "CPUExecutionProvider"]
     except Exception:
@@ -428,42 +431,93 @@ def get_ort_providers() -> List[str]:
     return ["CPUExecutionProvider"]
 
 
-def install_gpu_ort_runtime(quiet: bool = False) -> Dict[str, Any]:
+def detect_gpu_vendor() -> Optional[str]:
+    """Detects local GPU vendor ('nvidia', 'amd', or None) without importing PyTorch."""
+    import shutil
+    import subprocess
+    import sys
+
+    if shutil.which("nvidia-smi"):
+        return "nvidia"
+    if sys.platform == "win32":
+        try:
+            res = subprocess.run(
+                [
+                    "powershell",
+                    "-NoProfile",
+                    "-Command",
+                    "(Get-CimInstance Win32_VideoController | Select-Object -ExpandProperty Name) -join ';'",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=False,
+            )
+            names = (res.stdout or "").lower()
+            if "nvidia" in names:
+                return "nvidia"
+            if "amd" in names or "radeon" in names:
+                return "amd"
+        except Exception:
+            pass
+    elif shutil.which("rocm-smi") or os.path.exists("/dev/kfd"):
+        return "amd"
+    return None
+
+
+def install_gpu_ort_runtime(quiet: bool = False, vendor: Optional[str] = None) -> Dict[str, Any]:
     """
-    Replaces CPU-only `onnxruntime` with `onnxruntime-gpu` when CUDAExecutionProvider
-    is missing on an NVIDIA GPU host.
+    Replaces CPU-only `onnxruntime` with `onnxruntime-gpu` (NVIDIA) or `onnxruntime-directml`
+    (Windows AMD Radeon) when GPU execution providers are missing.
     """
     import importlib
     import shutil
     import subprocess
     import sys
 
+    target_vendor = vendor or detect_gpu_vendor() or "nvidia"
     try:
         import onnxruntime as ort
-        if "CUDAExecutionProvider" in set(ort.get_available_providers()):
+        avail = set(ort.get_available_providers())
+        if target_vendor == "nvidia" and "CUDAExecutionProvider" in avail:
             return {"status": "already_enabled", "provider": "CUDAExecutionProvider"}
+        if target_vendor == "amd" and ("DmlExecutionProvider" in avail or "ROCMExecutionProvider" in avail):
+            prov = "ROCMExecutionProvider" if "ROCMExecutionProvider" in avail else "DmlExecutionProvider"
+            return {"status": "already_enabled", "provider": prov}
     except Exception:
         pass
+
+    if target_vendor == "amd":
+        if sys.platform != "win32":
+            return {
+                "status": "manual_required",
+                "error": "AMD GPU on Linux requires ROCm ONNX Runtime (`onnxruntime-rocm` for your ROCm version).",
+            }
+        pkg = "onnxruntime-directml>=1.18.0"
+        label = "AMD GPU (DirectML)"
+    else:
+        pkg = "onnxruntime-gpu>=1.18.0"
+        label = "NVIDIA GPU (CUDA)"
 
     uv_exe = shutil.which("uv")
     if uv_exe:
         uninst_cmd = [uv_exe, "pip", "uninstall", "--python", sys.executable, "onnxruntime"]
-        inst_cmd = [uv_exe, "pip", "install", "--python", sys.executable, "--upgrade", "onnxruntime-gpu>=1.18.0"]
+        inst_cmd = [uv_exe, "pip", "install", "--python", sys.executable, "--upgrade", pkg]
     else:
         uninst_cmd = [sys.executable, "-m", "pip", "uninstall", "-y", "onnxruntime"]
-        inst_cmd = [sys.executable, "-m", "pip", "install", "--upgrade", "onnxruntime-gpu>=1.18.0"]
+        inst_cmd = [sys.executable, "-m", "pip", "install", "--upgrade", pkg]
 
     if not quiet:
-        print("[*] NVIDIA GPU detected — switching ONNX Runtime to `onnxruntime-gpu`...")
+        print(f"[*] {label} detected — switching ONNX Runtime to `{pkg}`...")
     subprocess.run(uninst_cmd, check=False, capture_output=quiet)
     res = subprocess.run(inst_cmd, check=False, capture_output=quiet)
     if res.returncode != 0:
         return {
             "status": "failed",
-            "error": f"onnxruntime-gpu install exited with {res.returncode}",
+            "error": f"{pkg} install exited with {res.returncode}",
         }
     importlib.invalidate_caches()
-    return {"status": "installed", "package": "onnxruntime-gpu>=1.18.0"}
+    return {"status": "installed", "package": pkg, "vendor": target_vendor}
 
 
 def create_ort_session(model_path: str, sess_options: Any = None):
@@ -985,9 +1039,11 @@ def collect_doctor_report() -> Dict[str, Any]:
 
     cfg = load_settings()
     hw = detect_hardware_profile()
+    gpu_vendor = detect_gpu_vendor()
     gpu_ort_hint = None
-    if hw["has_cuda"] and "CUDAExecutionProvider" not in ort_providers and "DmlExecutionProvider" not in ort_providers:
-        gpu_ort_hint = "NVIDIA GPU detected, but ONNX Runtime is CPU-only -> run `vidstd setup --gpu`"
+    has_gpu_ep = any(p in ort_providers for p in ("CUDAExecutionProvider", "DmlExecutionProvider", "ROCMExecutionProvider"))
+    if (hw["has_cuda"] or gpu_vendor is not None) and not has_gpu_ep:
+        gpu_ort_hint = f"{(gpu_vendor or 'GPU').upper()} GPU detected, but ONNX Runtime is CPU-only -> run `vidstd setup --gpu`"
 
     return {
         "python_version": platform.python_version(),
@@ -1003,7 +1059,8 @@ def collect_doctor_report() -> Dict[str, Any]:
             "version": ort_version,
             "providers": ort_providers,
             "cuda_enabled": "CUDAExecutionProvider" in ort_providers,
-            "gpu_enabled": ("CUDAExecutionProvider" in ort_providers) or ("DmlExecutionProvider" in ort_providers),
+            "gpu_enabled": has_gpu_ep,
+            "gpu_vendor": gpu_vendor,
             "gpu_ort_hint": gpu_ort_hint,
         },
         "rust_acceleration": {

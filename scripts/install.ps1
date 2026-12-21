@@ -40,14 +40,22 @@ if (-not (Test-Path $VidstdBin)) {
     throw "vidstd executable not found at $VidstdBin after installation."
 }
 
-if ((Get-Command nvidia-smi -ErrorAction SilentlyContinue) -and ($env:IMGSTD_ORT_CPU_ONLY -ne "1")) {
+if ($env:IMGSTD_ORT_CPU_ONLY -ne "1") {
     $ToolDir = (uv tool dir 2>$null | Select-Object -First 1)
     if ($ToolDir) {
         $ToolPy = Join-Path $ToolDir "imgstd\Scripts\python.exe"
         if (Test-Path $ToolPy) {
-            Write-Host "[*] NVIDIA GPU detected - enabling onnxruntime-gpu..." -ForegroundColor Cyan
-            & uv pip uninstall --python $ToolPy onnxruntime *>$null
-            & uv pip install --python $ToolPy --upgrade "onnxruntime-gpu>=1.18.0"
+            $HasNvidia = [bool](Get-Command nvidia-smi -ErrorAction SilentlyContinue)
+            $GpuNames = ((Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name) -join ";")
+            if ($HasNvidia -or ($GpuNames -match "NVIDIA")) {
+                Write-Host "[*] NVIDIA GPU detected - enabling onnxruntime-gpu..." -ForegroundColor Cyan
+                & uv pip uninstall --python $ToolPy onnxruntime *>$null
+                & uv pip install --python $ToolPy --upgrade "onnxruntime-gpu>=1.18.0"
+            } elseif ($GpuNames -match "AMD|Radeon") {
+                Write-Host "[*] AMD GPU detected - enabling onnxruntime-directml..." -ForegroundColor Cyan
+                & uv pip uninstall --python $ToolPy onnxruntime *>$null
+                & uv pip install --python $ToolPy --upgrade "onnxruntime-directml>=1.18.0"
+            }
         }
     }
 }

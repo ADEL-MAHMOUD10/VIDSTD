@@ -1031,6 +1031,7 @@ class TestSecurityReviewHardening:
     def test_gpu_ort_providers_and_install_switch(self, monkeypatch):
         import shutil
         import subprocess
+        import sys
         import onnxruntime as ort
         from imgstd_project.core import config as cfg_mod
 
@@ -1051,8 +1052,14 @@ class TestSecurityReviewHardening:
             return FakeProc()
 
         monkeypatch.setattr(subprocess, "run", fake_run)
-        res = cfg_mod.install_gpu_ort_runtime(quiet=True)
+        res = cfg_mod.install_gpu_ort_runtime(quiet=True, vendor="nvidia")
         assert res["status"] == "installed"
         assert len(cmds) == 2
         assert "uninstall" in cmds[0] and "onnxruntime" in cmds[0]
         assert "onnxruntime-gpu>=1.18.0" in cmds[1]
+
+        cmds.clear()
+        res_amd = cfg_mod.install_gpu_ort_runtime(quiet=True, vendor="amd")
+        if sys.platform == "win32":
+            assert res_amd["status"] == "installed"
+            assert "onnxruntime-directml>=1.18.0" in cmds[1]

@@ -396,6 +396,7 @@ def cmd_setup(args):
         download_model_weights,
         get_model_catalog,
         detect_hardware_profile,
+        detect_gpu_vendor,
         install_gpu_ort_runtime,
     )
 
@@ -408,11 +409,13 @@ def cmd_setup(args):
 
     quiet = getattr(args, "json", False)
     gpu_ort_res = None
+    gpu_vendor = detect_gpu_vendor()
     want_gpu = bool(getattr(args, "gpu", False)) or (
-        not bool(getattr(args, "cpu_only", False)) and detect_hardware_profile().get("has_cuda", False)
+        not bool(getattr(args, "cpu_only", False))
+        and (detect_hardware_profile().get("has_cuda", False) or gpu_vendor in ("nvidia", "amd"))
     )
     if want_gpu:
-        gpu_ort_res = install_gpu_ort_runtime(quiet=quiet)
+        gpu_ort_res = install_gpu_ort_runtime(quiet=quiet, vendor=gpu_vendor)
 
     base_res = download_base_vision_models(quiet=quiet)
     scene_res = download_model_weights(cfg["scene_model"], quiet=quiet, auto_install_deps=True)
