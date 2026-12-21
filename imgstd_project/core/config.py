@@ -345,15 +345,29 @@ def download_model_weights(model_id: str, quiet: bool = False, auto_install_deps
         if missing_vision and auto_install_deps:
             _auto_install_python_deps(VISION_EXTRA_PACKAGES, quiet=quiet)
             ok = analyzer._ensure_loaded()
+            if not ok:
+                # Fresh Python process ensures newly installed torch/open_clip .pth & DLL paths are loaded cleanly on Windows
+                import subprocess
+                import sys
+
+                sub_code = (
+                    "from imgstd_project.core.config import download_model_weights; "
+                    f"download_model_weights({canon_id!r}, quiet={bool(quiet)!r}, auto_install_deps=False)"
+                )
+                sub_res = subprocess.run([sys.executable, "-c", sub_code], check=False)
+                if sub_res.returncode == 0:
+                    ok = True
 
         if not ok:
+            detail = getattr(analyzer, "_last_error", None)
             if missing_vision and not auto_install_deps:
                 raise RuntimeError(
                     f"'{canon_id}' is not bundled in the core Pure-ONNX release and requires the optional [vision] stack "
                     f"(torch + open_clip_torch) to download & export. Install with `[full]` or keep using 'mobileclip2-s0'."
                 )
+            extra = f" Details: {detail}" if detail else ""
             raise RuntimeError(
-                f"Failed to download/initialize '{canon_id}'. Check internet connection and open_clip_torch installation."
+                f"Failed to download/initialize '{canon_id}'. Check internet connection and open_clip_torch installation.{extra}"
             )
     elapsed = round((time.perf_counter() - t0) * 1000.0, 1)
     if not quiet:

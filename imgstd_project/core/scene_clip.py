@@ -453,6 +453,7 @@ class MobileCLIPSceneAnalyzer:
                 self._export_visual_caches(cache_dir, vis)
                 return True
         except Exception as exc:
+            self._last_error = f"{type(exc).__name__}: {exc}"
             logger.warning("Failed to load MobileCLIP2 variant '%s' (%s); falling back to geometric heuristics.", self.open_clip_name, exc)
             self._visual = None
 
