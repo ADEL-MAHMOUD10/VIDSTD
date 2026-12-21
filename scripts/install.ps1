@@ -1,10 +1,12 @@
-﻿param(
-    [switch]$Full,
-    [string]$ArchiveUrl = "https://github.com/ADEL-MAHMOUD10/VIDSTD/archive/refs/heads/main.zip"
-)
+﻿$ErrorActionPreference = "Stop"
 
-$ErrorActionPreference = "Stop"
-$PkgSpec = if ($Full) { "imgstd[full] @ $ArchiveUrl" } else { $ArchiveUrl }
+$ArchiveUrl = if ($env:VIDSTD_ARCHIVE_URL) {
+    $env:VIDSTD_ARCHIVE_URL
+} else {
+    "https://github.com/ADEL-MAHMOUD10/VIDSTD/archive/refs/heads/main.zip"
+}
+$InstallFull = ($env:VIDSTD_FULL -eq "1" -or $env:VIDSTD_FULL -eq "true")
+$PkgSpec = if ($InstallFull) { "imgstd[full] @ $ArchiveUrl" } else { $ArchiveUrl }
 
 Write-Host "[*] Installing IMGSTD / VIDSTD..." -ForegroundColor Cyan
 
