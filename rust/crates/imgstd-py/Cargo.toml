@@ -11,4 +11,4 @@ crate-type = ["cdylib"]
 [dependencies]
 imgstd-core = { path = "../imgstd-core" }
 numpy = "0.24"
-pyo3 = { version = "0.24", features = ["extension-module"] }
+pyo3 = { version = "0.24", features = ["extension-module", "abi3-py310", "generate-import-lib"] }

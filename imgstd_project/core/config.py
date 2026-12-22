@@ -657,6 +657,115 @@ VIDSTD_FAST_RELEASE_ASSETS: Dict[Tuple[str, str], Dict[str, str]] = {
     },
 }
 
+IMGSTD_RS_WHEEL_RELEASE_ASSETS: Dict[Tuple[str, str], Dict[str, str]] = {
+    ("win32", "amd64"): {
+        "asset": "imgstd_rs-1.0.0-cp310-abi3-win_amd64.whl",
+        "sha256": "59eb92911c4f7d7aabd62ddd929b6c98fc12276cfe0003131fc9436b9faeebd8",
+    },
+    ("linux", "x86_64"): {
+        "asset": "imgstd_rs-1.0.0-cp310-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+        "sha256": "553ae0d7fa0d66c247bc7be2e530d6759909ef0f2d7d913d967d63438c8182ea",
+    },
+    ("darwin", "arm64"): {
+        "asset": "imgstd_rs-1.0.0-cp310-abi3-macosx_11_0_arm64.whl",
+        "sha256": "d82e817ef1ba87eeef5cacbd61aece305a34401965617004dc0c4be4402a345b",
+    },
+    ("darwin", "x86_64"): {
+        "asset": "imgstd_rs-1.0.0-cp310-abi3-macosx_10_12_x86_64.whl",
+        "sha256": "aae6e638b7484d59d2018c9fb04d9643966dea6794f71ab39fb1289e4482c526",
+    },
+}
+
+
+def install_imgstd_rs_wheel(
+    quiet: bool = False,
+    release_tag: str = "v1.0.0",
+    download_url: Optional[str] = None,
+    expected_sha256: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Downloads, SHA-256 verifies, and installs the matching PyO3 `cp310-abi3` native wheel
+    (`_imgstd_rs`) from GitHub Releases into the active Python environment.
+    """
+    import importlib
+    import platform
+    import shutil
+    import subprocess
+    import sys
+    import tempfile
+    import urllib.request
+
+    if not download_url:
+        try:
+            importlib.import_module("_imgstd_rs")
+            return {"status": "already_installed"}
+        except ImportError:
+            pass
+
+    arch_raw = platform.machine().lower()
+    if arch_raw in ("x86_64", "amd64", "x64"):
+        norm_arch = "amd64" if sys.platform == "win32" else "x86_64"
+    elif arch_raw in ("aarch64", "arm64"):
+        norm_arch = "arm64"
+    else:
+        norm_arch = arch_raw
+
+    spec = IMGSTD_RS_WHEEL_RELEASE_ASSETS.get((sys.platform, norm_arch))
+    if not download_url and spec is None:
+        return {"status": "unsupported_platform", "platform": f"{sys.platform}/{norm_arch}"}
+
+    asset_name = spec["asset"] if spec else os.path.basename(download_url or "imgstd_rs-1.0.0-cp310-abi3.whl")
+    exp_sha = (expected_sha256 or (spec["sha256"] if spec else "")).lower()
+    url = download_url or f"https://github.com/ADEL-MAHMOUD10/VIDSTD/releases/download/{release_tag}/{asset_name}"
+    if url.startswith("http://"):
+        raise RuntimeError(f"Refusing insecure HTTP download for imgstd-rs wheel: {url}")
+
+    if not quiet:
+        print(f"[*] Downloading native Rust Python wheel ({asset_name})...")
+
+    tmp_dir = tempfile.mkdtemp(prefix="imgstd_rs_whl_")
+    tmp_whl = os.path.join(tmp_dir, asset_name)
+    try:
+        if os.path.isfile(url):
+            shutil.copyfile(url, tmp_whl)
+        else:
+            req = urllib.request.Request(url, headers={"User-Agent": "IMGSTD-VIDSTD/1.0"})
+            with urllib.request.urlopen(req, timeout=60) as resp, open(tmp_whl, "wb") as out_f:
+                max_bytes = 32 * 1024 * 1024
+                written = 0
+                while True:
+                    chunk = resp.read(256 * 1024)
+                    if not chunk:
+                        break
+                    written += len(chunk)
+                    if written > max_bytes:
+                        raise RuntimeError("imgstd-rs wheel exceeds safety size limit (32 MB).")
+                    out_f.write(chunk)
+
+        if exp_sha:
+            actual_sha = _compute_file_sha256(tmp_whl).lower()
+            if actual_sha != exp_sha:
+                raise RuntimeError(
+                    f"SHA-256 verification failed for imgstd-rs wheel '{asset_name}': expected {exp_sha}, got {actual_sha}"
+                )
+
+        uv_exe = shutil.which("uv")
+        if uv_exe:
+            cmd = [uv_exe, "pip", "install", "--python", sys.executable, "--force-reinstall", "--no-deps", tmp_whl]
+        else:
+            cmd = [sys.executable, "-m", "pip", "install", "--force-reinstall", "--no-deps", tmp_whl]
+
+        res = subprocess.run(cmd, check=False, capture_output=quiet)
+        if res.returncode != 0:
+            raise RuntimeError(f"Failed to install verified imgstd-rs wheel (exit {res.returncode}).")
+
+        importlib.invalidate_caches()
+        if not quiet:
+            print(f"[+] Verified SHA-256 & installed native Rust extension: {asset_name}")
+        return {"status": "installed", "asset": asset_name, "sha256": exp_sha}
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
 
 def download_vidstd_fast_binary(
     weights_dir: Optional[str] = None,

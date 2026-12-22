@@ -5,7 +5,6 @@ use numpy::{
     PyArray1, PyArray2, PyArray3, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2,
     PyReadonlyArray3, PyUntypedArrayMethods,
 };
-use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
@@ -49,11 +48,10 @@ fn b85encode_rs(py: Python<'_>, raw: &Bound<'_, PyAny>) -> PyResult<String> {
     if let Ok(slice) = raw.extract::<&[u8]>() {
         return Ok(py.allow_threads(|| imgstd_core::b85::b85_encode(slice)));
     }
-    if let Ok(buf) = PyBuffer::<u8>::get(raw) {
-        let vec = buf
-            .to_vec(py)
-            .map_err(|e| PyValueError::new_err(format!("Invalid byte buffer: {}", e)))?;
-        return Ok(py.allow_threads(|| imgstd_core::b85::b85_encode(&vec)));
+    if let Ok(tb) = raw.call_method0("tobytes") {
+        if let Ok(slice) = tb.extract::<&[u8]>() {
+            return Ok(py.allow_threads(|| imgstd_core::b85::b85_encode(slice)));
+        }
     }
     Err(PyValueError::new_err(
         "Expected a bytes-like object (bytes, bytearray, memoryview)",
@@ -68,11 +66,15 @@ fn b85decode_rs<'py>(py: Python<'py>, s: &Bound<'py, PyAny>) -> PyResult<Bound<'
         text.as_bytes()
     } else if let Ok(slice) = s.extract::<&[u8]>() {
         slice
-    } else if let Ok(buf) = PyBuffer::<u8>::get(s) {
-        owned = buf
-            .to_vec(py)
-            .map_err(|e| PyValueError::new_err(format!("Invalid Base85 byte buffer: {}", e)))?;
-        &owned
+    } else if let Ok(tb) = s.call_method0("tobytes") {
+        if let Ok(slice) = tb.extract::<&[u8]>() {
+            owned = slice.to_vec();
+            &owned
+        } else {
+            return Err(PyValueError::new_err(
+                "Expected str or bytes-like object for b85decode",
+            ));
+        }
     } else {
         return Err(PyValueError::new_err(
             "Expected str or bytes-like object for b85decode",
