@@ -212,6 +212,11 @@ def cmd_vid_encode(args):
         enable_smolvlm2=_resolve_smolvlm2_flag(args),
         enable_audio=not getattr(args, "no_audio", False),
         adaptive_sampling=not getattr(args, "no_adaptive", False),
+        enable_stt=bool(getattr(args, "stt", False)),
+        stt_model=getattr(args, "stt_model", "tiny") or "tiny",
+        stt_lang=getattr(args, "stt_lang", None),
+        extract_subtitles=not getattr(args, "no_subtitles", False),
+        auto_install_stt=True,
     )
     print(f"[+] Video encoding finished in {metrics['encode_time_ms']} ms")
     print(f"    - Saved to:          {output_path}")
@@ -278,6 +283,13 @@ def cmd_vid_inspect(args):
             print("\n## Audio Events & Soundscape (PANNs MobileNetV2)")
             for aud in res["audio_events"]:
                 print(f"- **{aud['audio_id']}** ({aud['time']} | {aud['dominant']}): {aud['tags']}")
+        if res.get("transcript_segments"):
+            print("\n## Speech Transcript & Subtitles")
+            for trn in res["transcript_segments"]:
+                print(
+                    f"- **{trn['transcript_id']}** ({trn['time']} | {trn['lang']} | {trn['source']}): "
+                    f"{_wrap_untrusted_media_text(trn['text'])}"
+                )
         return
 
     print(f"[*] Inspecting VIDSTD stream: {args.vidstd_file}")
@@ -307,6 +319,11 @@ def cmd_vid_inspect(args):
         print(f"\n--- Audio Events & Soundscape ({len(res['audio_events'])} Spans) ---")
         for aud in res["audio_events"]:
             print(f"  [{aud['audio_id']}] {aud['time']} | {aud['dominant']} -> {aud['tags']}")
+
+    if res.get("transcript_segments"):
+        print(f"\n--- Speech Transcript / Subtitles ({len(res['transcript_segments'])} Segments) ---")
+        for trn in res["transcript_segments"]:
+            print(f"  [{trn['transcript_id']}] {trn['time']} ({trn['lang']}, {trn['source']}) -> \"{trn['text']}\"")
 
 
 def cmd_vid_frame(args):
@@ -430,7 +447,14 @@ def cmd_setup(args):
     except Exception as exc:
         dl_list.append({"model_id": "panns-mobilenetv2", "status": f"skipped ({exc})"})
 
-    from imgstd_project.core.config import download_vidstd_fast_binary
+    from imgstd_project.core.config import download_vidstd_fast_binary, install_imgstd_rs_wheel
+    try:
+        whl_res = install_imgstd_rs_wheel(quiet=quiet)
+        dl_list.append({"model_id": "imgstd-rs-wheel", "status": whl_res.get("status", "skipped")})
+    except Exception as exc:
+        if "SHA-256" in str(exc):
+            raise
+        dl_list.append({"model_id": "imgstd-rs-wheel", "status": f"skipped ({exc})"})
     try:
         rs_res = download_vidstd_fast_binary(quiet=quiet)
         dl_list.append({"model_id": "vidstd-fast", "status": rs_res.get("status", "skipped")})
@@ -438,6 +462,12 @@ def cmd_setup(args):
         if "SHA-256" in str(exc):
             raise
         dl_list.append({"model_id": "vidstd-fast", "status": f"skipped ({exc})"})
+
+    if getattr(args, "stt", False):
+        from imgstd_project.core.transcript import ensure_stt_model_ready
+        stt_m = getattr(args, "stt_model", "tiny") or "tiny"
+        stt_res = ensure_stt_model_ready(model_size=stt_m, auto_install_deps=True, quiet=quiet)
+        dl_list.append(stt_res)
 
     if quiet:
         print(json.dumps({
@@ -705,6 +735,8 @@ def main():
     p_setup = subparsers.add_parser("setup", help="Initialize and download base vision models (YOLO11n-seg, YOLO-World, RapidOCR) and chosen scene model")
     p_setup.add_argument("--model", help="Also select & download a MobileCLIP2 model (default: current active model)", default=None)
     p_setup.add_argument("--smolvlm2", help="Also enable and download SmolVLM2-500M-Video-Instruct (~1 GB)", action="store_true")
+    p_setup.add_argument("--stt", help="Also install faster-whisper and pre-download the lightweight STT model (default: tiny)", action="store_true")
+    p_setup.add_argument("--stt-model", choices=["tiny", "base", "small"], default="tiny", help="faster-whisper model size to pre-download with --stt (default: tiny)")
     setup_ort_grp = p_setup.add_mutually_exclusive_group()
     setup_ort_grp.add_argument("--gpu", help="Switch ONNX Runtime to onnxruntime-gpu for NVIDIA CUDA acceleration", action="store_true")
     setup_ort_grp.add_argument("--cpu-only", help="Keep CPU-only onnxruntime even if an NVIDIA GPU is present", action="store_true")
@@ -791,6 +823,10 @@ def main():
     venc_vlm_grp.add_argument("--no-smolvlm2", help="Force disable SmolVLM2 for this run", action="store_true")
     p_venc.add_argument("--no-audio", help="Disable PANNs MobileNetV2 audio analysis", action="store_true")
     p_venc.add_argument("--no-adaptive", help="Disable scene-aware adaptive frame sampling in --semantic-only mode", action="store_true")
+    p_venc.add_argument("--stt", help="Enable opt-in fast Speech-to-Text via faster-whisper (auto-skipped if subtitles exist or no speech)", action="store_true")
+    p_venc.add_argument("--stt-model", choices=["tiny", "base", "small"], default="tiny", help="faster-whisper model size when --stt is set (default: tiny)")
+    p_venc.add_argument("--stt-lang", default=None, help="Optional language hint for --stt (e.g. ar, en)")
+    p_venc.add_argument("--no-subtitles", help="Skip automatic sidecar/embedded subtitle extraction", action="store_true")
     p_venc.set_defaults(func=cmd_vid_encode)
 
     # Video Reference command (ultra-fast alias for vid-encode --semantic-only)
@@ -805,6 +841,10 @@ def main():
     vref_vlm_grp.add_argument("--no-smolvlm2", help="Force disable SmolVLM2 for this run", action="store_true")
     p_vref.add_argument("--no-audio", help="Disable PANNs MobileNetV2 audio analysis", action="store_true")
     p_vref.add_argument("--no-adaptive", help="Disable scene-aware adaptive frame sampling", action="store_true")
+    p_vref.add_argument("--stt", help="Enable opt-in fast Speech-to-Text via faster-whisper (auto-skipped if subtitles exist or no speech)", action="store_true")
+    p_vref.add_argument("--stt-model", choices=["tiny", "base", "small"], default="tiny", help="faster-whisper model size when --stt is set (default: tiny)")
+    p_vref.add_argument("--stt-lang", default=None, help="Optional language hint for --stt (e.g. ar, en)")
+    p_vref.add_argument("--no-subtitles", help="Skip automatic sidecar/embedded subtitle extraction", action="store_true")
     p_vref.set_defaults(func=cmd_vid_encode, semantic_only=True, gop_size=24)
 
     # Video Inspect command
@@ -844,7 +884,7 @@ def main():
     p_srch.add_argument("query", help="Search query (English or Arabic)")
     p_srch.add_argument("--db", help="Custom SQLite FTS5 database path", default=None)
     p_srch.add_argument("--limit", help="Max results (default: 20)", type=int, default=20)
-    p_srch.add_argument("--layer", choices=["SCENE", "TXT", "AUD_EVT", "TRK", "OBJ"], help="Restrict search to a semantic layer", default=None)
+    p_srch.add_argument("--layer", choices=["SCENE", "TXT", "AUD_EVT", "TRK", "OBJ", "TRANSCRIPT"], help="Restrict search to a semantic layer", default=None)
     p_srch.add_argument("--json", help="Output results as JSON", action="store_true")
     p_srch.add_argument("--llm", help="Output prompt-injection-safe Markdown for Non-Vision LLMs", action="store_true")
     p_srch.set_defaults(func=cmd_search)

@@ -123,8 +123,9 @@ pip install -e ".[dev]"
 Model weights are excluded from Git (`weights/` is gitignored) and stored cleanly inside `./weights` (or `~/.imgstd/weights` when installed outside a repo). Running `vidstd setup` fetches the Pure-ONNX weights bundle from GitHub Releases and verifies every `.onnx` / `.npz` checksum via **SHA-256** (`imgstd_project/spec/onnx_manifest.json`):
 
 ```bash
-# Optional: also select & download a specific MobileCLIP2 variant and/or SmolVLM2 (requires [full]):
+# Optional: also select & download a specific MobileCLIP2 variant, SmolVLM2 ([full]), or fast STT (faster-whisper tiny):
 vidstd setup --model mobileclip2-s2 --smolvlm2
+vidstd setup --stt
 ```
 
 Even without `vidstd setup`, weights are **automatically downloaded** when you select a model in settings or run your first encode command.
@@ -172,7 +173,10 @@ vidstd config reset
 
 ```bash
 # Build lightweight AI semantic reference (<1 MB, fast on CPU) from an existing video:
+# (Automatically extracts embedded or sidecar .srt/.vtt subtitles at zero AI cost)
 vidstd vid-ref "video.mp4" -o "video_ref.vidstd"
+# Optional ultra-fast Speech-to-Text via faster-whisper (tiny int8, beam=1, VAD; skipped if no speech):
+vidstd vid-ref "video.mp4" --stt -o "video_ref.vidstd"
 # Or skip audio event tagging (PANNs MobileNetV2 + ffmpeg):
 vidstd vid-ref "video.mp4" --no-audio -o "video_ref.vidstd"
 

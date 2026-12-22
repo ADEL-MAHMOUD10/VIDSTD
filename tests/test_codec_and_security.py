@@ -1254,3 +1254,174 @@ class TestSecurityReviewHardening:
         mcp_hits = mcp_mod.search_media_library_tool(target_tok, layer="SCENE")
         assert mcp_hits["total_hits"] >= 1
         assert all(str(media_dir) in os.path.abspath(h["file_path"]) for h in mcp_hits["results"])
+
+    def test_imgstd_rs_wheel_sha256_verification(self, monkeypatch, tmp_path):
+        import hashlib
+        import subprocess
+        from imgstd_project.core import config as cfg_mod
+
+        fake_whl = tmp_path / "imgstd_rs-1.0.0-cp310-abi3-win_amd64.whl"
+        payload = b"PK\x03\x04fake-abi3-wheel"
+        fake_whl.write_bytes(payload)
+        good_sha = hashlib.sha256(payload).hexdigest()
+
+        with pytest.raises(RuntimeError, match="SHA-256 verification failed"):
+            cfg_mod.install_imgstd_rs_wheel(
+                quiet=True,
+                download_url=str(fake_whl),
+                expected_sha256="f" * 64,
+            )
+
+        cmds = []
+
+        class FakeProc:
+            returncode = 0
+
+        monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: (cmds.append(cmd), FakeProc())[1])
+        res = cfg_mod.install_imgstd_rs_wheel(
+            quiet=True,
+            download_url=str(fake_whl),
+            expected_sha256=good_sha,
+        )
+        assert res["status"] == "installed"
+        assert len(cmds) == 1
+        assert "--no-deps" in cmds[0]
+
+    def test_subtitle_sidecar_extraction_vidstd_roundtrip_and_fts5_search(self, monkeypatch, tmp_path):
+        import subprocess
+        import sys
+        from imgstd_project.core import library_index as li_mod
+        from imgstd_project.core import video_codec as vc_mod
+
+        vid_file = tmp_path / "lecture.mp4"
+        vid_file.write_bytes(b"dummy")
+        srt_file = tmp_path / "lecture.srt"
+        srt_file.write_text(
+            "1\n00:00:01,000 --> 00:00:04,500\n<i>Welcome to quantum optics | part 1</i>\n\n"
+            "2\n00:00:05,000 --> 00:00:08,250\nمرحبا بكم في الشرح السريع\n",
+            encoding="utf-8",
+        )
+
+        frames = [np.full((32, 32, 3), 40, dtype=np.uint8), np.full((32, 32, 3), 45, dtype=np.uint8)]
+        monkeypatch.setattr(
+            vc_mod.FastMediaReader,
+            "stream_video",
+            staticmethod(
+                lambda *args, **kwargs: {
+                    "frames": frames,
+                    "fps": 2.0,
+                    "estimated_frames": 2,
+                    "width": 32,
+                    "height": 32,
+                    "channels": 3,
+                    "has_audio": False,
+                }
+            ),
+        )
+
+        out_vidstd = tmp_path / "lecture.vidstd"
+        code, metrics = vc_mod.encode_video_to_vidstd(
+            str(vid_file),
+            output_path=str(out_vidstd),
+            semantic_only=True,
+            enable_audio=False,
+            enable_stt=False,
+        )
+        assert metrics["transcript_segments_count"] == 2
+        assert metrics["transcript_source"] == "subtitle_sidecar"
+
+        insp = vc_mod.inspect_vidstd(str(out_vidstd))
+        assert len(insp["transcript_segments"]) == 2
+        assert insp["transcript_segments"][0]["text"] == "Welcome to quantum optics | part 1"
+        assert "مرحبا بكم" in insp["transcript_segments"][1]["text"]
+
+        # Verify CLI --llm wraps transcript text in <media_text> delimiters
+        cli_res = subprocess.run(
+            [sys.executable, "-m", "imgstd_project.cli", "vid-inspect", str(out_vidstd), "--llm"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=True,
+        )
+        assert "## Speech Transcript & Subtitles" in cli_res.stdout
+        assert "<media_text>Welcome to quantum optics | part 1</media_text>" in cli_res.stdout
+
+        # Verify SQLite FTS5 indexes and searches TRANSCRIPT layer
+        db_path = tmp_path / "trn_fts.db"
+        li_mod.index_media_directory(str(tmp_path), db_path=str(db_path))
+        hits = li_mod.search_media_library("quantum optics", db_path=str(db_path), layer="TRANSCRIPT")
+        assert hits["total_hits"] == 1
+        assert hits["results"][0]["ref_id"] == "TRN:001"
+
+    def test_stt_panns_no_speech_skip_and_mocked_faster_whisper(self, monkeypatch, tmp_path):
+        import sys
+        import types
+        from imgstd_project.core import transcript as trn_mod
+
+        vid_file = tmp_path / "clip.mp4"
+        vid_file.write_bytes(b"dummy")
+
+        # 1. When PANNs confirms zero speech, faster-whisper must be skipped completely
+        no_speech_audio = {
+            "has_audio": True,
+            "decoded_windows": [{"is_silent": False, "groups": {"music": 0.85}, "tags": [("Music", 0.85)]}],
+        }
+        monkeypatch.setattr(trn_mod, "extract_subtitles", lambda _p: None)
+        monkeypatch.setattr(
+            trn_mod,
+            "transcribe_audio_faster_whisper",
+            lambda *a, **kw: (_ for _ in ()).throw(AssertionError("STT should be skipped when PANNs finds no speech!")),
+        )
+        skipped = trn_mod.extract_video_transcript(
+            str(vid_file), enable_stt=True, allow_subtitles=True, pre_audio=no_speech_audio
+        )
+        assert skipped["has_transcript"] is False
+        assert skipped["source"] == "skipped_no_speech"
+
+        # 2. When speech IS present, mocked faster-whisper runs with beam_size=1, vad_filter=True, int8 on CPU
+        monkeypatch.undo()
+        trn_mod._WHISPER_MODEL_CACHE.clear()
+        monkeypatch.setattr(trn_mod, "extract_subtitles", lambda _p: None)
+
+        captured = {}
+
+        class FakeSeg:
+            def __init__(self, start, end, text):
+                self.start = start
+                self.end = end
+                self.text = text
+
+        class FakeInfo:
+            language = "en"
+
+        class FakeWhisperModel:
+            def __init__(self, model_size, device="cpu", compute_type="int8", download_root=None):
+                captured["init"] = (model_size, device, compute_type)
+
+            def transcribe(self, path, **kwargs):
+                captured["transcribe"] = kwargs
+                return [FakeSeg(0.5, 2.2, "System check complete")], FakeInfo()
+
+        fake_mod = types.ModuleType("faster_whisper")
+        fake_mod.WhisperModel = FakeWhisperModel
+        monkeypatch.setitem(sys.modules, "faster_whisper", fake_mod)
+        from imgstd_project.core import config as cfg_mod
+        monkeypatch.setattr(cfg_mod, "detect_hardware_profile", lambda: {"has_cuda": False, "device": "cpu", "cpu_cores": 4})
+
+        speech_audio = {
+            "has_audio": True,
+            "decoded_windows": [{"is_silent": False, "groups": {"speech": 0.72}, "tags": [("Speech", 0.72)]}],
+        }
+        res = trn_mod.extract_video_transcript(
+            str(vid_file), enable_stt=True, stt_model="tiny", pre_audio=speech_audio
+        )
+        assert res["has_transcript"] is True
+        assert captured["init"] == ("tiny", "cpu", "int8")
+        assert captured["transcribe"]["beam_size"] == 1
+        assert captured["transcribe"]["vad_filter"] is True
+        assert res["segments"][0]["text"] == "System check complete"
+
+        # 3. Verify `vidstd setup --stt` helper pre-caches the requested model cleanly
+        ready = trn_mod.ensure_stt_model_ready("tiny", auto_install_deps=False, quiet=True)
+        assert ready["model_id"] == "faster-whisper-tiny"
+        assert "ready" in ready["status"]

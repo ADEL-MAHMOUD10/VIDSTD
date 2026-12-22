@@ -100,6 +100,11 @@ def _extract_vidstd_entries(file_path: str) -> Tuple[float, List[Tuple[str, str,
         if txt:
             rows.append(("AUD_EVT", str(aud.get("audio_id", "")), str(aud.get("time", "")), txt))
 
+    for trn in insp.get("transcript_segments", []) or []:
+        t_val = str(trn.get("text", "") or "").strip()
+        if t_val:
+            rows.append(("TRANSCRIPT", str(trn.get("transcript_id", "")), str(trn.get("time", "")), t_val))
+
     return dur, rows
 
 

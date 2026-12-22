@@ -195,6 +195,7 @@ class TemporalObjectTracker:
         self.scenes: List[SceneRecord] = []
         self.camera_events: List[Dict[str, Any]] = []
         self.audio_events: List[Dict[str, Any]] = []
+        self.transcript_segments: List[Dict[str, Any]] = []
         self._next_trk_id = 1
         self._next_txt_id = 1
         self._current_scene_idx = 1
@@ -209,6 +210,10 @@ class TemporalObjectTracker:
     def set_audio_events(self, events: List[Dict[str, Any]]):
         """Attaches PANNs MobileNetV2 audio event timeline segments."""
         self.audio_events = events
+
+    def set_transcript_segments(self, segments: List[Dict[str, Any]]):
+        """Attaches subtitle or opt-in STT (`TRN:`) transcript segments."""
+        self.transcript_segments = segments
 
     def start_new_scene(self, start_frame: int, context: str = "General scene"):
         """Closes previous scene (and its active entity/text tracks to prevent cross-scene bleeding) and opens a new scene."""
@@ -523,6 +528,24 @@ class TemporalObjectTracker:
                 f"DOMINANT:{ae.get('dominant', 'ambient')}|TAGS:\"{tags_esc}\""
             )
 
+        # 1d. Subtitles / Opt-In Speech Transcript (TRN)
+        for idx_t, trn in enumerate(self.transcript_segments, 1):
+            tid = str(trn.get("transcript_id") or f"TRN:{idx_t:03d}")
+            lang = str(trn.get("lang") or "sub").replace("|", "_").replace("\n", "")
+            src = str(trn.get("source") or "subtitle").replace("|", "_").replace("\n", "")
+            esc_txt = (
+                str(trn.get("text", ""))
+                .replace("\\", "\\\\")
+                .replace('"', '\\"')
+                .replace("|", "\\|")
+                .replace("\r", " ")
+                .replace("\n", "\\n")
+            )
+            lines.append(
+                f"{tid}|TIME:{float(trn.get('start_time_sec', 0.0)):.2f}s->{float(trn.get('end_time_sec', 0.0)):.2f}s|"
+                f"LANG:{lang}|SRC:{src}|TXT:\"{esc_txt}\""
+            )
+
         # 2. Tracked Objects & Structures (Event-Deduplicated Lifecycle Format)
         for trk in self.tracks:
             if not trk.action:
@@ -605,6 +628,8 @@ class TemporalObjectTracker:
             ],
             "audio_events_count": len(self.audio_events),
             "audio_events": self.audio_events,
+            "transcript_segments_count": len(self.transcript_segments),
+            "transcript_segments": self.transcript_segments,
         }
 
     @staticmethod

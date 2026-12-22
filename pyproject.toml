@@ -35,8 +35,11 @@ neural = [
     "accelerate>=0.30.0",
     "huggingface_hub>=0.25.0",
 ]
+stt = [
+    "faster-whisper>=1.0.0",
+]
 full = [
-    "imgstd[vision,neural]",
+    "imgstd[vision,neural,stt]",
 ]
 dev = [
     "pytest>=8.0.0",

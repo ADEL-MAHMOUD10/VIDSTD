@@ -49,6 +49,11 @@ class VideoEncoder:
         enable_smolvlm2: Optional[bool] = None,
         enable_audio: bool = True,
         adaptive_sampling: bool = True,
+        enable_stt: bool = False,
+        stt_model: str = "tiny",
+        stt_lang: Optional[str] = None,
+        extract_subtitles: bool = True,
+        auto_install_stt: bool = False,
     ):
         from .config import load_settings, normalize_scene_model_name
         cfg = load_settings()
@@ -57,6 +62,11 @@ class VideoEncoder:
         self.semantic_only = semantic_only
         self.enable_audio = bool(enable_audio)
         self.adaptive_sampling = bool(adaptive_sampling)
+        self.enable_stt = bool(enable_stt)
+        self.stt_model = str(stt_model or "tiny").strip().lower()
+        self.stt_lang = stt_lang
+        self.extract_subtitles = bool(extract_subtitles)
+        self.auto_install_stt = bool(auto_install_stt)
         default_fps = float(cfg.get("sample_fps", 2.0))
         self.sample_fps = (sample_fps if sample_fps is not None else default_fps) if semantic_only else sample_fps
         min_sc = max(2, int(round(self.sample_fps))) if (semantic_only and self.sample_fps) else 24
@@ -524,6 +534,35 @@ class VideoEncoder:
                 except Exception as exc:
                     logger.warning("PANNs scene alignment failed (%s); continuing with visual-only timeline.", exc)
 
+            transcript_segments_count = 0
+            transcript_source = "disabled"
+            if isinstance(video_input, str) and os.path.exists(video_input) and (self.extract_subtitles or self.enable_stt):
+                try:
+                    from .transcript import extract_video_transcript
+                    trn_res = extract_video_transcript(
+                        video_input,
+                        enable_stt=self.enable_stt,
+                        stt_model=self.stt_model,
+                        stt_lang=self.stt_lang,
+                        allow_subtitles=self.extract_subtitles,
+                        pre_audio=pre_audio,
+                        auto_install_deps=self.auto_install_stt,
+                    )
+                    transcript_source = str(trn_res.get("source", "disabled"))
+                    if trn_res.get("has_transcript") and trn_res.get("segments"):
+                        tracker.set_transcript_segments(trn_res["segments"])
+                        transcript_segments_count = len(trn_res["segments"])
+                        print(
+                            f"[+] Transcript extracted ({transcript_source}): {transcript_segments_count} segments.",
+                            flush=True,
+                        )
+                    elif transcript_source == "skipped_no_speech" and self.enable_stt:
+                        print("[*] STT skipped: PANNs detected no speech in audio track.", flush=True)
+                except Exception as exc:
+                    if self.enable_stt:
+                        raise
+                    logger.warning("Subtitle/transcript extraction skipped (%s).", exc)
+
             # -------------------------------------------------------------
             # Container Assembly & Exact Byte Offsets
             # -------------------------------------------------------------
@@ -673,6 +712,8 @@ class VideoEncoder:
             "stream_sha256": stream_sha,
             "output_size_bytes": output_size_bytes,
             "audio_events_count": audio_events_count,
+            "transcript_segments_count": transcript_segments_count,
+            "transcript_source": transcript_source,
             "scene_model": self.scene_model,
             "smolvlm2_enabled": self.enable_smolvlm2,
             "timeline_summary": tracker.to_json_summary()
@@ -1174,6 +1215,7 @@ class VideoInspector:
         text_events = []
         camera_motion_events = []
         audio_events = []
+        transcript_segments = []
 
         for line in timeline_str.strip().split("\n"):
             line = line.strip()
@@ -1218,6 +1260,20 @@ class VideoInspector:
                     "time": am.get("TIME", ""),
                     "dominant": am.get("DOMINANT", ""),
                     "tags": self._unescape_quoted(am.get("TAGS", ""))
+                })
+            elif line.startswith("TRN:"):
+                parts = self._split_unescaped_pipes(line)
+                trm = {}
+                for p in parts:
+                    if ":" in p:
+                        k, v = p.split(":", 1)
+                        trm[k] = v
+                transcript_segments.append({
+                    "transcript_id": parts[0],
+                    "time": trm.get("TIME", ""),
+                    "lang": trm.get("LANG", "sub"),
+                    "source": trm.get("SRC", "subtitle"),
+                    "text": self._unescape_quoted(trm.get("TXT", "")),
                 })
             elif line.startswith("TRK:"):
                 parts = self._split_unescaped_pipes(line)
@@ -1284,6 +1340,7 @@ class VideoInspector:
             "text_events": text_events,
             "camera_motion_events": camera_motion_events,
             "audio_events": audio_events,
+            "transcript_segments": transcript_segments,
         }
 
     def get_overview(self, vidstd_source: str) -> Dict[str, Any]:
@@ -1502,6 +1559,11 @@ def encode_video_to_vidstd(
     enable_smolvlm2: Optional[bool] = None,
     enable_audio: bool = True,
     adaptive_sampling: bool = True,
+    enable_stt: bool = False,
+    stt_model: str = "tiny",
+    stt_lang: Optional[str] = None,
+    extract_subtitles: bool = True,
+    auto_install_stt: bool = False,
 ) -> Tuple[str, Dict[str, Any]]:
     encoder = VideoEncoder(
         gop_size=gop_size,
@@ -1512,6 +1574,11 @@ def encode_video_to_vidstd(
         enable_smolvlm2=enable_smolvlm2,
         enable_audio=enable_audio,
         adaptive_sampling=adaptive_sampling,
+        enable_stt=enable_stt,
+        stt_model=stt_model,
+        stt_lang=stt_lang,
+        extract_subtitles=extract_subtitles,
+        auto_install_stt=auto_install_stt,
     )
     return encoder.encode(video_input, output_path=output_path)
 

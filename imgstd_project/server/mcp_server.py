@@ -832,7 +832,7 @@ def search_media_library_tool(
         query: Search query string (English or Arabic).
         folder_path: Optional sandbox folder to refresh the index from before searching.
         limit: Max number of matches to return (1..200).
-        layer: Optional layer filter ('SCENE', 'TXT', 'AUD_EVT', 'TRK', 'OBJ').
+        layer: Optional layer filter ('SCENE', 'TXT', 'AUD_EVT', 'TRK', 'OBJ', 'TRANSCRIPT').
     """
     from imgstd_project.core.library_index import index_media_directory, search_media_library
 

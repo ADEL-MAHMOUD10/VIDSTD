@@ -1,0 +1,330 @@
+"""
+VIDSTD Fast Two-Tier Speech Transcript Engine (`[TRANSCRIPT]` / `TRN:` Layer).
+1. Zero-cost Subtitle Extraction first (sidecar `.srt`/`.vtt` or embedded subtitles via `ffmpeg`, ~0-50 ms).
+2. Strictly Opt-in ultra-fast Speech-to-Text via `faster-whisper` (`tiny` default, `int8` CPU /
+   `float16` CUDA, `beam_size=1`, `vad_filter=True`), automatically skipped when PANNs confirms
+   there is no speech in the audio track.
+"""
+
+import logging
+import os
+import re
+import subprocess
+from typing import Any, Dict, List, Optional, Tuple
+
+from .audio_panns import resolve_ffmpeg_exe
+
+logger = logging.getLogger("imgstd.transcript")
+
+_WHISPER_MODEL_CACHE: Dict[Tuple[str, str, str], Any] = {}
+
+_SPEECH_TAGS = {
+    "Speech",
+    "Conversation",
+    "Narration, monologue",
+    "Male speech, man speaking",
+    "Female speech, woman speaking",
+    "Child speech, kid speaking",
+    "Singing",
+}
+
+_TIME_RE = re.compile(
+    r"(?:(?P<h>\d{1,2}):)?(?P<m>\d{1,2}):(?P<s>\d{1,2})(?:[,.](?P<ms>\d{1,3}))?"
+)
+_TAG_STRIP_RE = re.compile(r"<[^>]+>|\{\\[^}]+\}")
+
+
+def _parse_timestamp_sec(raw: str) -> Optional[float]:
+    m = _TIME_RE.match(raw.strip())
+    if not m:
+        return None
+    h = int(m.group("h") or 0)
+    mi = int(m.group("m") or 0)
+    s = int(m.group("s") or 0)
+    ms_str = (m.group("ms") or "0").ljust(3, "0")[:3]
+    ms = int(ms_str)
+    return round(h * 3600.0 + mi * 60.0 + s + ms / 1000.0, 2)
+
+
+def parse_srt_vtt(
+    raw_text: str,
+    lang: str = "sub",
+    source: str = "subtitle",
+) -> List[Dict[str, Any]]:
+    """Parses SRT or WebVTT subtitle text into normalized `TRN:001..N` transcript segments."""
+    if not raw_text or not raw_text.strip():
+        return []
+
+    clean_raw = raw_text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+    blocks = re.split(r"\n{2,}", clean_raw.strip())
+    segments: List[Dict[str, Any]] = []
+
+    for blk in blocks:
+        lines = [ln.strip() for ln in blk.split("\n") if ln.strip()]
+        if not lines:
+            continue
+        if lines[0].upper().startswith("WEBVTT") or lines[0].upper().startswith("NOTE"):
+            continue
+
+        time_line_idx = -1
+        for i, ln in enumerate(lines):
+            if "-->" in ln:
+                time_line_idx = i
+                break
+        if time_line_idx < 0:
+            continue
+
+        t_parts = lines[time_line_idx].split("-->", 1)
+        st = _parse_timestamp_sec(t_parts[0].strip().split()[0])
+        en = _parse_timestamp_sec(t_parts[1].strip().split()[0])
+        if st is None or en is None:
+            continue
+
+        text_lines = lines[time_line_idx + 1:]
+        joined = " ".join(text_lines)
+        joined = _TAG_STRIP_RE.sub("", joined)
+        joined = re.sub(r"\s+", " ", joined).strip()
+        if not joined:
+            continue
+
+        idx = len(segments) + 1
+        segments.append(
+            {
+                "transcript_id": f"TRN:{idx:03d}",
+                "start_time_sec": st,
+                "end_time_sec": max(st, en),
+                "lang": lang,
+                "source": source,
+                "text": joined,
+            }
+        )
+
+    return segments
+
+
+def extract_subtitles(video_path: str) -> Optional[Dict[str, Any]]:
+    """
+    Zero-AI-cost subtitle extraction (< 50 ms):
+    1. Checks sidecar `.srt` / `.vtt` files next to `video_path`.
+    2. Falls back to extracting an embedded subtitle track via `ffmpeg`.
+    """
+    if not isinstance(video_path, str) or not os.path.isfile(video_path):
+        return None
+
+    stem, _ = os.path.splitext(video_path)
+    sidecar_candidates = [
+        (f"{stem}.srt", "sub"),
+        (f"{stem}.vtt", "sub"),
+        (f"{stem}.en.srt", "en"),
+        (f"{stem}.ar.srt", "ar"),
+        (f"{stem}.en.vtt", "en"),
+        (f"{stem}.ar.vtt", "ar"),
+    ]
+    for path_cand, lang_hint in sidecar_candidates:
+        if os.path.isfile(path_cand):
+            try:
+                raw = open(path_cand, "r", encoding="utf-8-sig", errors="replace").read()
+                segs = parse_srt_vtt(raw, lang=lang_hint, source="subtitle_sidecar")
+                if segs:
+                    return {
+                        "has_transcript": True,
+                        "source": "subtitle_sidecar",
+                        "language": lang_hint,
+                        "segments": segs,
+                    }
+            except OSError:
+                continue
+
+    ffmpeg = resolve_ffmpeg_exe()
+    if not ffmpeg:
+        return None
+
+    cmd = [
+        ffmpeg,
+        "-nostdin",
+        "-hide_banner",
+        "-v",
+        "error",
+        "-i",
+        video_path,
+        "-map",
+        "0:s:0",
+        "-f",
+        "srt",
+        "pipe:1",
+    ]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, check=False, timeout=15)
+        if proc.returncode == 0 and proc.stdout:
+            raw = proc.stdout.decode("utf-8", errors="replace")
+            segs = parse_srt_vtt(raw, lang="sub", source="subtitle_embedded")
+            if segs:
+                return {
+                    "has_transcript": True,
+                    "source": "subtitle_embedded",
+                    "language": "sub",
+                    "segments": segs,
+                }
+    except Exception as exc:
+        logger.debug("Embedded subtitle probe skipped (%s).", exc)
+
+    return None
+
+
+def _panns_detected_speech(pre_audio: Optional[Dict[str, Any]]) -> bool:
+    """Returns False only when PANNs ran cleanly and confirmed zero speech across all audio windows."""
+    if not pre_audio or not pre_audio.get("has_audio"):
+        return True
+    windows = pre_audio.get("decoded_windows") or []
+    if not windows:
+        return True
+    for w in windows:
+        if w.get("is_silent"):
+            continue
+        groups = w.get("groups") or {}
+        if float(groups.get("speech", 0.0)) >= 0.12:
+            return True
+        for tag_name, score in w.get("tags") or []:
+            if tag_name in _SPEECH_TAGS and float(score) >= 0.12:
+                return True
+    return False
+
+
+def ensure_stt_model_ready(
+    model_size: str = "tiny",
+    auto_install_deps: bool = True,
+    quiet: bool = False,
+) -> Dict[str, Any]:
+    """
+    Ensures `faster-whisper` is installed and pre-downloads/caches the chosen STT model
+    (default: `tiny`, ~75 MB) inside `weights/faster_whisper` for instant offline `--stt` runs.
+    """
+    from .config import _auto_install_python_deps, detect_hardware_profile, get_weights_root
+
+    try:
+        from faster_whisper import WhisperModel
+    except ImportError as exc:
+        if auto_install_deps:
+            _auto_install_python_deps(["faster-whisper>=1.0.0"], quiet=quiet)
+            from faster_whisper import WhisperModel
+        else:
+            raise RuntimeError(
+                "Optional STT requires 'faster-whisper'. Install with: pip install \"imgstd[stt]\" "
+                "(or pip install faster-whisper)."
+            ) from exc
+
+    hw = detect_hardware_profile()
+    device = "cuda" if hw.get("has_cuda") else "cpu"
+    compute_type = "float16" if device == "cuda" else "int8"
+    dl_root = os.path.join(get_weights_root(), "faster_whisper")
+    os.makedirs(dl_root, exist_ok=True)
+    cache_key = (model_size, device, compute_type)
+
+    if cache_key not in _WHISPER_MODEL_CACHE:
+        if not quiet:
+            print(f"[*] Downloading & caching faster-whisper '{model_size}' ({device}/{compute_type})...", flush=True)
+        try:
+            model = WhisperModel(model_size, device=device, compute_type=compute_type, download_root=dl_root)
+        except Exception:
+            if device == "cuda":
+                device, compute_type = "cpu", "int8"
+                cache_key = (model_size, device, compute_type)
+                model = WhisperModel(model_size, device=device, compute_type=compute_type, download_root=dl_root)
+            else:
+                raise
+        _WHISPER_MODEL_CACHE[cache_key] = model
+
+    return {
+        "model_id": f"faster-whisper-{model_size}",
+        "status": f"ready ({device}/{compute_type})",
+        "path": dl_root,
+    }
+
+
+def transcribe_audio_faster_whisper(
+    video_path: str,
+    model_size: str = "tiny",
+    language: Optional[str] = None,
+    auto_install_deps: bool = False,
+    quiet: bool = False,
+) -> Dict[str, Any]:
+    """
+    Opt-in ultra-fast STT via `faster-whisper` (`CTranslate2`, zero PyTorch):
+    Uses `int8` on CPU / `float16` on CUDA, greedy `beam_size=1`, and `vad_filter=True`.
+    """
+    from .config import detect_hardware_profile
+
+    ensure_stt_model_ready(model_size=model_size, auto_install_deps=auto_install_deps, quiet=quiet)
+    hw = detect_hardware_profile()
+    device = "cuda" if hw.get("has_cuda") else "cpu"
+    compute_type = "float16" if device == "cuda" else "int8"
+    model = _WHISPER_MODEL_CACHE.get((model_size, device, compute_type)) or _WHISPER_MODEL_CACHE[(model_size, "cpu", "int8")]
+
+    raw_segments, info = model.transcribe(
+        video_path,
+        beam_size=1,
+        vad_filter=True,
+        language=language,
+        condition_on_previous_text=False,
+    )
+    det_lang = getattr(info, "language", None) or language or "auto"
+    segments: List[Dict[str, Any]] = []
+    for seg in raw_segments:
+        txt = re.sub(r"\s+", " ", str(getattr(seg, "text", "") or "")).strip()
+        if not txt:
+            continue
+        idx = len(segments) + 1
+        st = round(float(getattr(seg, "start", 0.0)), 2)
+        en = round(max(st, float(getattr(seg, "end", st))), 2)
+        segments.append(
+            {
+                "transcript_id": f"TRN:{idx:03d}",
+                "start_time_sec": st,
+                "end_time_sec": en,
+                "lang": str(det_lang),
+                "source": f"faster-whisper:{model_size}",
+                "text": txt,
+            }
+        )
+
+    return {
+        "has_transcript": bool(segments),
+        "source": f"faster-whisper:{model_size}",
+        "language": str(det_lang),
+        "segments": segments,
+    }
+
+
+def extract_video_transcript(
+    video_path: str,
+    enable_stt: bool = False,
+    stt_model: str = "tiny",
+    stt_lang: Optional[str] = None,
+    allow_subtitles: bool = True,
+    pre_audio: Optional[Dict[str, Any]] = None,
+    auto_install_deps: bool = False,
+    quiet: bool = False,
+) -> Dict[str, Any]:
+    """
+    Two-tier transcript extractor:
+    1. Always extracts sidecar/embedded subtitles first (zero AI cost) when `allow_subtitles=True`.
+    2. Runs opt-in `faster-whisper` only when `enable_stt=True` and PANNs did not rule out speech.
+    """
+    if allow_subtitles:
+        sub_res = extract_subtitles(video_path)
+        if sub_res and sub_res.get("has_transcript"):
+            return sub_res
+
+    if not enable_stt:
+        return {"has_transcript": False, "source": "disabled", "language": "", "segments": []}
+
+    if not _panns_detected_speech(pre_audio):
+        return {"has_transcript": False, "source": "skipped_no_speech", "language": "", "segments": []}
+
+    return transcribe_audio_faster_whisper(
+        video_path,
+        model_size=stt_model,
+        language=stt_lang,
+        auto_install_deps=auto_install_deps,
+        quiet=quiet,
+    )
