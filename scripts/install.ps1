@@ -40,28 +40,13 @@ if (-not (Test-Path $VidstdBin)) {
     throw "vidstd executable not found at $VidstdBin after installation."
 }
 
-if ($env:IMGSTD_ORT_CPU_ONLY -ne "1") {
-    $ToolDir = (uv tool dir 2>$null | Select-Object -First 1)
-    if ($ToolDir) {
-        $ToolPy = Join-Path $ToolDir "imgstd\Scripts\python.exe"
-        if (Test-Path $ToolPy) {
-            $HasNvidia = [bool](Get-Command nvidia-smi -ErrorAction SilentlyContinue)
-            $GpuNames = ((Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name) -join ";")
-            if ($HasNvidia -or ($GpuNames -match "NVIDIA")) {
-                Write-Host "[*] NVIDIA GPU detected - enabling onnxruntime-gpu..." -ForegroundColor Cyan
-                & uv pip uninstall --python $ToolPy onnxruntime *>$null
-                & uv pip install --python $ToolPy --upgrade "onnxruntime-gpu>=1.18.0"
-            } elseif ($GpuNames -match "AMD|Radeon") {
-                Write-Host "[*] AMD GPU detected - enabling onnxruntime-directml..." -ForegroundColor Cyan
-                & uv pip uninstall --python $ToolPy onnxruntime *>$null
-                & uv pip install --python $ToolPy --upgrade "onnxruntime-directml>=1.18.0"
-            }
-        }
-    }
+# GPU ORT detection/install (CUDA or DirectML fallback) is handled once inside `vidstd setup`
+Write-Host "[*] Running initial model setup, GPU check, and environment doctor..." -ForegroundColor Cyan
+$SetupArgs = @("setup")
+if ($env:IMGSTD_ORT_CPU_ONLY -eq "1") {
+    $SetupArgs += "--cpu-only"
 }
-
-Write-Host "[*] Running initial model setup and environment doctor..." -ForegroundColor Cyan
-& $VidstdBin setup
+& $VidstdBin @SetupArgs
 if ($LASTEXITCODE -ne 0) {
     throw "vidstd setup failed with exit code $LASTEXITCODE."
 }

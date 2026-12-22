@@ -18,20 +18,16 @@ fi
 uv tool install --force --python 3.12 "${PKG_SPEC}"
 uv tool update-shell >/dev/null 2>&1 || true
 
-if command -v nvidia-smi >/dev/null 2>&1 && [[ "${IMGSTD_ORT_CPU_ONLY:-0}" != "1" ]]; then
-  TOOL_DIR="$(uv tool dir 2>/dev/null || true)"
-  TOOL_PY="${TOOL_DIR}/imgstd/bin/python"
-  if [[ -x "${TOOL_PY}" ]]; then
-    echo "[*] NVIDIA GPU detected — enabling onnxruntime-gpu..."
-    uv pip uninstall --python "${TOOL_PY}" onnxruntime >/dev/null 2>&1 || true
-    uv pip install --python "${TOOL_PY}" --upgrade "onnxruntime-gpu>=1.18.0" || true
-  fi
-fi
-
 VIDSTD_BIN="$(command -v vidstd || echo "${HOME}/.local/bin/vidstd")"
 
-echo "[*] Running initial model setup & environment doctor..."
-"${VIDSTD_BIN}" setup
+# GPU ORT detection/install is handled once inside `vidstd setup`
+SETUP_ARGS=(setup)
+if [[ "${IMGSTD_ORT_CPU_ONLY:-0}" == "1" ]]; then
+  SETUP_ARGS+=(--cpu-only)
+fi
+
+echo "[*] Running initial model setup, GPU check & environment doctor..."
+"${VIDSTD_BIN}" "${SETUP_ARGS[@]}"
 "${VIDSTD_BIN}" doctor
 
 echo "[+] Done! Ensure ~/.local/bin is in your PATH, then run: vidstd --help"

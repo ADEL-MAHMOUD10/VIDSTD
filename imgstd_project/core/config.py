@@ -6,7 +6,7 @@ sampling FPS, YOLO confidence) along with hardware-aware recommendations and pra
 
 import os
 import json
-from typing import Dict, Any, Optional, List
+from typing import Dict, Any, Optional, List, Tuple
 
 
 DEFAULT_SETTINGS: Dict[str, Any] = {
@@ -579,20 +579,178 @@ def install_gpu_ort_runtime(quiet: bool = False, vendor: Optional[str] = None) -
     return {"status": "installed", "package": pkg, "vendor": target_vendor}
 
 
+_ORT_FALLBACK_WARNED = False
+_LAST_ACTIVE_ORT_PROVIDER: Optional[str] = None
+
+
+def get_active_ort_provider() -> str:
+    """Returns the last actually bound ONNXRuntime provider (or best available without forcing model load)."""
+    if _LAST_ACTIVE_ORT_PROVIDER:
+        return _LAST_ACTIVE_ORT_PROVIDER
+    provs = get_ort_providers()
+    return provs[0] if provs else "CPUExecutionProvider"
+
+
 def create_ort_session(model_path: str, sess_options: Any = None):
-    """Creates an ONNXRuntime InferenceSession preferring GPU when available with safe CPU fallback."""
+    """Creates an ONNXRuntime InferenceSession preferring GPU when available with visible CPU fallback."""
+    import logging
     import onnxruntime as ort
+
+    global _ORT_FALLBACK_WARNED, _LAST_ACTIVE_ORT_PROVIDER
+    logger = logging.getLogger("imgstd.config")
+
     providers = get_ort_providers()
     if sess_options is None:
         sess_options = ort.SessionOptions()
         sess_options.log_severity_level = 3
     kwargs: Dict[str, Any] = {"providers": providers, "sess_options": sess_options}
     try:
-        return ort.InferenceSession(model_path, **kwargs)
-    except Exception:
+        sess = ort.InferenceSession(model_path, **kwargs)
+        bound = sess.get_providers()
+        active = bound[0] if bound else "CPUExecutionProvider"
+        _LAST_ACTIVE_ORT_PROVIDER = active
+        if providers[0] != "CPUExecutionProvider" and active == "CPUExecutionProvider" and not _ORT_FALLBACK_WARNED:
+            _ORT_FALLBACK_WARNED = True
+            logger.warning(
+                "Requested GPU provider '%s' but ONNXRuntime fell back to CPUExecutionProvider. "
+                "Run `vidstd doctor` or `vidstd setup --gpu` to verify GPU runtime.",
+                providers[0],
+            )
+        return sess
+    except Exception as exc:
         if providers != ["CPUExecutionProvider"]:
+            if not _ORT_FALLBACK_WARNED:
+                _ORT_FALLBACK_WARNED = True
+                logger.warning(
+                    "GPU ONNXRuntime provider '%s' failed (%s); falling back to CPUExecutionProvider. "
+                    "Run `vidstd doctor` or `vidstd setup --gpu` to diagnose.",
+                    providers[0],
+                    exc,
+                )
             kwargs["providers"] = ["CPUExecutionProvider"]
-            return ort.InferenceSession(model_path, **kwargs)
+            sess = ort.InferenceSession(model_path, **kwargs)
+            _LAST_ACTIVE_ORT_PROVIDER = "CPUExecutionProvider"
+            return sess
+        raise
+
+
+VIDSTD_FAST_RELEASE_ASSETS: Dict[Tuple[str, str], Dict[str, str]] = {
+    ("win32", "amd64"): {
+        "asset": "vidstd-fast.exe",
+        "sha256": "4418d7182402a9e7ffe81f5fa815e93059cd44da6a79a1fd01aa6cb6dd87bb72",
+        "local_name": "vidstd-fast.exe",
+    },
+    ("linux", "x86_64"): {
+        "asset": "vidstd-fast-linux-x86_64",
+        "sha256": "e3ddf79f371dcbf8118bcb560920660063721db049e03085f521abe1002843e4",
+        "local_name": "vidstd-fast",
+    },
+    ("darwin", "arm64"): {
+        "asset": "vidstd-fast-macos-arm64",
+        "sha256": "aea095f316e742889dc0d0868329f5b5243cf771b219210b35e192bb735a0a73",
+        "local_name": "vidstd-fast",
+    },
+    ("darwin", "x86_64"): {
+        "asset": "vidstd-fast-macos-x86_64",
+        "sha256": "85c0a3dc267ee4d537c179762d071f58a60063ab046fcde674f7aed60b62711a",
+        "local_name": "vidstd-fast",
+    },
+}
+
+
+def download_vidstd_fast_binary(
+    weights_dir: Optional[str] = None,
+    quiet: bool = False,
+    release_tag: str = "v1.0.0",
+    download_url: Optional[str] = None,
+    expected_sha256: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Downloads and SHA-256 verifies the native Rust `vidstd-fast` CLI binary into `weights_dir`.
+    Skips download if already available on PATH or cached locally with matching SHA-256.
+    """
+    import platform
+    import shutil
+    import sys
+    import tempfile
+    import urllib.request
+
+    target_dir = os.path.abspath(weights_dir or get_weights_root())
+    os.makedirs(target_dir, exist_ok=True)
+
+    arch_raw = platform.machine().lower()
+    if arch_raw in ("x86_64", "amd64", "x64"):
+        norm_arch = "amd64" if sys.platform == "win32" else "x86_64"
+    elif arch_raw in ("aarch64", "arm64"):
+        norm_arch = "arm64"
+    else:
+        norm_arch = arch_raw
+
+    spec = VIDSTD_FAST_RELEASE_ASSETS.get((sys.platform, norm_arch))
+    if not download_url and spec is None:
+        return {"status": "unsupported_platform", "platform": f"{sys.platform}/{norm_arch}"}
+
+    local_name = spec["local_name"] if spec else ("vidstd-fast.exe" if sys.platform == "win32" else "vidstd-fast")
+    dest_path = os.path.join(target_dir, local_name)
+    exp_sha = (expected_sha256 or (spec["sha256"] if spec else "")).lower()
+
+    if not download_url:
+        on_path = shutil.which(local_name)
+        if on_path and os.path.isfile(on_path):
+            return {"status": "already_on_path", "path": on_path}
+
+    if os.path.isfile(dest_path) and exp_sha:
+        try:
+            if _compute_file_sha256(dest_path).lower() == exp_sha:
+                return {"status": "already_cached", "path": dest_path}
+        except OSError:
+            pass
+
+    url = download_url or f"https://github.com/ADEL-MAHMOUD10/VIDSTD/releases/download/{release_tag}/{spec['asset']}"
+    if url.startswith("http://"):
+        raise RuntimeError(f"Refusing insecure HTTP download for vidstd-fast: {url}")
+
+    if not quiet:
+        print(f"[*] Downloading native Rust binary ({os.path.basename(url)})...")
+
+    fd, tmp_path = tempfile.mkstemp(prefix="vidstd_fast_", dir=target_dir)
+    os.close(fd)
+    try:
+        if os.path.isfile(url):
+            shutil.copyfile(url, tmp_path)
+        else:
+            req = urllib.request.Request(url, headers={"User-Agent": "IMGSTD-VIDSTD/1.0"})
+            with urllib.request.urlopen(req, timeout=60) as resp, open(tmp_path, "wb") as out_f:
+                max_bytes = 64 * 1024 * 1024
+                written = 0
+                while True:
+                    chunk = resp.read(256 * 1024)
+                    if not chunk:
+                        break
+                    written += len(chunk)
+                    if written > max_bytes:
+                        raise RuntimeError("vidstd-fast binary exceeds safety size limit (64 MB).")
+                    out_f.write(chunk)
+
+        if exp_sha:
+            actual_sha = _compute_file_sha256(tmp_path).lower()
+            if actual_sha != exp_sha:
+                raise RuntimeError(
+                    f"SHA-256 verification failed for vidstd-fast: expected {exp_sha}, got {actual_sha}"
+                )
+
+        os.replace(tmp_path, dest_path)
+        if sys.platform != "win32":
+            os.chmod(dest_path, 0o755)
+        if not quiet:
+            print(f"[+] Verified SHA-256 & installed native Rust CLI: {dest_path}")
+        return {"status": "downloaded", "path": dest_path, "sha256": exp_sha}
+    except Exception:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
         raise
 
 

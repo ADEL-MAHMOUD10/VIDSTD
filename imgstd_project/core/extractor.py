@@ -130,7 +130,8 @@ class OpenCVDNNYoloSeg:
             sess = create_ort_session(onnx_path)
             self._ort_session = sess
             self._ort_input_name = sess.get_inputs()[0].name
-        except Exception:
+        except Exception as exc:
+            logger.warning("ONNXRuntime init failed for '%s' (%s); falling back to OpenCV DNN CPU.", onnx_path, exc)
             self.net = cv2.dnn.readNetFromONNX(onnx_path)
 
     def predict(
