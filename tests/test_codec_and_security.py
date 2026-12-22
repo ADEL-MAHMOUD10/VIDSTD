@@ -1065,3 +1065,192 @@ class TestSecurityReviewHardening:
         if sys.platform == "win32":
             assert res_amd["status"] == "installed"
             assert "onnxruntime-directml>=1.18.0" in cmds[1]
+
+    def test_streaming_chunked_audio_matches_full_windows(self, monkeypatch):
+        from imgstd_project.core import audio_panns as ap
+
+        sr = ap.PANNS_SAMPLE_RATE
+        # 5s split across 2 overlapping chunks (0..3s and 1..5s)
+        c1 = np.full(3 * sr, 0.25, dtype=np.float32)
+        c2 = np.full(4 * sr, 0.25, dtype=np.float32)
+        monkeypatch.setattr(
+            ap,
+            "iter_audio_pcm_chunks_ffmpeg",
+            lambda *args, **kwargs: iter([(0.0, c1), (1.0, c2)]),
+        )
+        # Fail immediately if legacy full-buffer loader is called
+        monkeypatch.setattr(
+            ap,
+            "extract_audio_pcm_ffmpeg",
+            lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("Full PCM buffer loader should not be used!")),
+        )
+
+        class FakeAnalyzer:
+            def predict_batch_logmel(self, batch):
+                return np.full((batch.shape[0], 527), 0.0, dtype=np.float32)
+
+            def decode_window_tags(self, probs, rms=0.0, top_k=3):
+                return {
+                    "is_silent": False,
+                    "tags": [("Explosion", 0.65)],
+                    "groups": {"explosion": 0.65},
+                    "summary": "Explosion (0.65)",
+                }
+
+        monkeypatch.setattr(ap, "get_panns_analyzer", lambda weights_dir=None: FakeAnalyzer())
+        monkeypatch.setattr(ap, "compute_log_mel_spectrogram", lambda pcm, sample_rate=sr: np.zeros((max(200, len(pcm) // ap.PANNS_HOP_SIZE), 64), dtype=np.float32))
+
+        track = ap.analyze_audio_track("dummy.mp4", window_sec=2.0, hop_sec=1.0)
+        assert track["has_audio"] is True
+        assert track["duration_sec"] == 5.0
+        assert len(track["decoded_windows"]) == 4  # [0-2], [1-3], [2-4], [3-5]
+        assert track["peak_times"] == [1.0, 2.0, 3.0, 4.0]
+
+    def test_fractional_fps_header_and_adaptive_sampling(self, monkeypatch, tmp_path):
+        import cv2
+        from imgstd_project.core import video_codec as vc_mod
+        from imgstd_project.core import media_io as mio_mod
+
+        # 1. Verify fractional FPS (29.970) survives header encode/inspect without rounding to 30.0
+        frames = [np.full((64, 64, 3), 20, dtype=np.uint8), np.full((64, 64, 3), 25, dtype=np.uint8)]
+        monkeypatch.setattr(
+            vc_mod.FastMediaReader,
+            "stream_video",
+            staticmethod(
+                lambda *args, **kwargs: {
+                    "frames": frames,
+                    "fps": 29.97,
+                    "estimated_frames": 2,
+                    "width": 64,
+                    "height": 64,
+                    "channels": 3,
+                    "has_audio": False,
+                }
+            ),
+        )
+        code, _ = vc_mod.encode_video_to_vidstd("fake.mp4", semantic_only=True, enable_audio=False)
+        assert "FPS:29.970" in code
+        insp = vc_mod.inspect_vidstd(code)
+        assert abs(float(insp["video_metadata"]["fps"]) - 29.97) < 0.001
+
+        # 2. Verify adaptive_sampling catches a mid-interval flash/cut and skips redundant static ticks
+        vid_path = tmp_path / "adaptive.avi"
+        fourcc = cv2.VideoWriter_fourcc(*"MJPG")
+        vw = cv2.VideoWriter(str(vid_path), fourcc, 24.0, (64, 64))
+        assert vw.isOpened()
+        for idx in range(72):
+            # Mostly identical dark frames, with a bright white flash at frame 16 (between 2 FPS ticks 12 and 24!)
+            val = 240 if 15 <= idx <= 17 else 15
+            vw.write(np.full((64, 64, 3), val, dtype=np.uint8))
+        vw.release()
+
+        stream_ad = mio_mod.FastMediaReader._stream_with_cv2_and_ffmpeg(
+            str(vid_path), target_fps=2.0, extract_audio=False, adaptive_sampling=True
+        )
+        emitted_indices = [idx for idx, _, _ in stream_ad["generator"]()]
+        assert 0 in emitted_indices
+        assert any(14 <= idx <= 18 for idx in emitted_indices), f"Flash missed: {emitted_indices}"
+        assert len(emitted_indices) < 7  # skips redundant static 2 FPS ticks while refreshing
+
+    def test_vidstd_fast_sha256_verification_and_ort_fallback_warning(self, monkeypatch, tmp_path, caplog):
+        import hashlib
+        import logging
+        import onnxruntime as ort
+        from imgstd_project.core import config as cfg_mod
+
+        fake_bin = tmp_path / "fake_vidstd_fast"
+        payload = b"hello-rust-binary"
+        fake_bin.write_bytes(payload)
+        good_sha = hashlib.sha256(payload).hexdigest()
+
+        out_dir = tmp_path / "weights"
+        with pytest.raises(RuntimeError, match="SHA-256 verification failed"):
+            cfg_mod.download_vidstd_fast_binary(
+                weights_dir=str(out_dir),
+                quiet=True,
+                download_url=str(fake_bin),
+                expected_sha256="0" * 64,
+            )
+
+        res = cfg_mod.download_vidstd_fast_binary(
+            weights_dir=str(out_dir),
+            quiet=True,
+            download_url=str(fake_bin),
+            expected_sha256=good_sha,
+        )
+        assert res["status"] == "downloaded"
+        assert os.path.isfile(res["path"])
+
+        # Verify GPU -> CPU fallback logs a visible warning
+        cfg_mod._ORT_FALLBACK_WARNED = False
+        monkeypatch.setattr(cfg_mod, "get_ort_providers", lambda: ["CUDAExecutionProvider", "CPUExecutionProvider"])
+
+        class FakeSession:
+            def get_providers(self):
+                return ["CPUExecutionProvider"]
+
+        monkeypatch.setattr(ort, "InferenceSession", lambda *args, **kwargs: FakeSession())
+        with caplog.at_level(logging.WARNING, logger="imgstd.config"):
+            sess = cfg_mod.create_ort_session("dummy.onnx")
+        assert sess.get_providers() == ["CPUExecutionProvider"]
+        assert cfg_mod.get_active_ort_provider() == "CPUExecutionProvider"
+        assert any("fell back to CPUExecutionProvider" in rec.message for rec in caplog.records)
+
+    def test_sqlite_fts5_library_index_and_search_cli_and_mcp(self, monkeypatch, tmp_path):
+        import subprocess
+        import sys
+        from imgstd_project.core import library_index as li_mod
+        from imgstd_project.core import video_codec as vc_mod
+        from imgstd_project.server import mcp_server as mcp_mod
+
+        media_dir = tmp_path / "lib"
+        media_dir.mkdir()
+        db_path = tmp_path / "lib_fts.db"
+
+        # Write a real .imgstd file
+        img = np.full((32, 32, 3), 120, dtype=np.uint8)
+        img_code, _ = encode_image(img, extractor=FastColorSegmenter(), version="V02")
+        (media_dir / "sample.imgstd").write_text(img_code, encoding="utf-8")
+
+        # Write a real .vidstd semantic ref file and search a real indexed token from its SCENE context
+        v_code, _ = vc_mod.encode_video_to_vidstd(
+            [np.full((32, 32, 3), 30, dtype=np.uint8), np.full((32, 32, 3), 35, dtype=np.uint8)],
+            semantic_only=True,
+            enable_audio=False,
+        )
+        (media_dir / "launch.vidstd").write_text(v_code, encoding="utf-8")
+        v_insp = vc_mod.inspect_vidstd(str(media_dir / "launch.vidstd"))
+        import re as _re
+        ctx_tokens = [t for t in _re.findall(r"[A-Za-z]{4,}", v_insp["scenes"][0]["context"])]
+        assert ctx_tokens, f"Expected searchable token in scene context: {v_insp['scenes'][0]['context']}"
+        target_tok = ctx_tokens[0]
+
+        idx1 = li_mod.index_media_directory(str(media_dir), db_path=str(db_path))
+        assert idx1["indexed_files"] == 2
+        assert idx1["total_entries"] >= 2
+
+        # Second pass skips unchanged files
+        idx2 = li_mod.index_media_directory(str(media_dir), db_path=str(db_path))
+        assert idx2["indexed_files"] == 0
+        assert idx2["skipped_unchanged"] == 2
+
+        hits = li_mod.search_media_library(target_tok, db_path=str(db_path), layer="SCENE")
+        assert hits["total_hits"] >= 1
+        assert any("launch.vidstd" in h["file_path"] for h in hits["results"])
+
+        # Verify CLI --llm wraps matched text in <media_text> delimiters
+        cli_res = subprocess.run(
+            [sys.executable, "-m", "imgstd_project.cli", "search", target_tok, "--db", str(db_path), "--llm"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert "<media_text>" in cli_res.stdout and target_tok.lower() in cli_res.stdout.lower()
+
+        # Verify MCP sandbox-enforced index & search tools
+        monkeypatch.setenv("IMGSTD_SANDBOX_ROOT", str(media_dir))
+        mcp_idx = mcp_mod.index_media_library_tool(".")
+        assert mcp_idx["indexed_files"] == 2
+        mcp_hits = mcp_mod.search_media_library_tool(target_tok, layer="SCENE")
+        assert mcp_hits["total_hits"] >= 1
+        assert all(str(media_dir) in os.path.abspath(h["file_path"]) for h in mcp_hits["results"])
