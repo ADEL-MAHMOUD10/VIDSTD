@@ -201,7 +201,7 @@ def extract_audio_pcm_ffmpeg(
         "pipe:1",
     ]
     try:
-        proc = subprocess.run(cmd, capture_output=True, check=False)
+        proc = subprocess.run(cmd, capture_output=True, check=False, timeout=300)
         if proc.returncode != 0 or not proc.stdout:
             return None
         n_bytes = len(proc.stdout) - (len(proc.stdout) % 4)
@@ -212,6 +212,98 @@ def extract_audio_pcm_ffmpeg(
     except Exception as exc:
         logger.warning("ffmpeg PCM audio extraction failed (%s).", exc)
         return None
+
+
+def iter_audio_pcm_chunks_ffmpeg(
+    video_path: str,
+    sample_rate: int = PANNS_SAMPLE_RATE,
+    chunk_sec: float = 20.0,
+    overlap_sec: float = 2.0,
+):
+    """
+    Streams decoded mono float32 PCM from `ffmpeg` in constant O(1) memory chunks.
+    Yields `(chunk_start_sec, pcm_chunk)` so multi-hour videos never load full PCM into RAM.
+    """
+    if not isinstance(video_path, str) or not os.path.exists(video_path):
+        return
+    ffmpeg = resolve_ffmpeg_exe()
+    if not ffmpeg:
+        return
+
+    sr = int(sample_rate)
+    step_samples = max(sr, int(round(max(2.0, chunk_sec) * sr)))
+    overlap_samples = max(0, int(round(max(0.0, overlap_sec) * sr)))
+    read_bytes = step_samples * 4
+
+    cmd = [
+        ffmpeg,
+        "-nostdin",
+        "-hide_banner",
+        "-v",
+        "error",
+        "-i",
+        video_path,
+        "-vn",
+        "-sn",
+        "-dn",
+        "-ac",
+        "1",
+        "-ar",
+        str(sr),
+        "-f",
+        "f32le",
+        "-acodec",
+        "pcm_f32le",
+        "pipe:1",
+    ]
+    proc = None
+    try:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        if proc.stdout is None:
+            return
+
+        tail = np.empty(0, dtype=np.float32)
+        emitted_samples = 0
+        carry_raw = b""
+        while True:
+            raw = proc.stdout.read(read_bytes)
+            if not raw:
+                break
+            if carry_raw:
+                raw = carry_raw + raw
+                carry_raw = b""
+            rem = len(raw) % 4
+            if rem:
+                carry_raw = raw[-rem:]
+                raw = raw[:-rem]
+            if not raw:
+                continue
+            new_pcm = np.frombuffer(raw, dtype="<f4").copy()
+            if len(tail) > 0:
+                chunk_pcm = np.concatenate([tail, new_pcm])
+                chunk_start_sec = (emitted_samples - len(tail)) / float(sr)
+            else:
+                chunk_pcm = new_pcm
+                chunk_start_sec = emitted_samples / float(sr)
+            emitted_samples += len(new_pcm)
+            yield chunk_start_sec, chunk_pcm
+            if overlap_samples > 0:
+                tail = chunk_pcm[-overlap_samples:].copy() if len(chunk_pcm) > overlap_samples else chunk_pcm.copy()
+            else:
+                tail = np.empty(0, dtype=np.float32)
+    except Exception as exc:
+        logger.warning("Streaming ffmpeg PCM audio extraction failed (%s).", exc)
+    finally:
+        if proc is not None:
+            try:
+                if proc.stdout is not None:
+                    proc.stdout.close()
+                proc.wait(timeout=10)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
 
 
 def extract_encoded_audio_ffmpeg(video_path: str) -> Tuple[bool, Optional[bytes], Optional[str]]:
@@ -245,7 +337,7 @@ def extract_encoded_audio_ffmpeg(video_path: str) -> Tuple[bool, Optional[bytes]
         "pipe:1",
     ]
     try:
-        proc = subprocess.run(cmd, capture_output=True, check=False)
+        proc = subprocess.run(cmd, capture_output=True, check=False, timeout=300)
         if proc.returncode != 0 or not proc.stdout:
             return False, None, None
         return True, proc.stdout, "adts"
@@ -611,61 +703,93 @@ def analyze_audio_track(
     hop_sec: float = 1.0,
 ) -> Dict[str, Any]:
     """
-    Pre-analyze the audio track ONCE via `ffmpeg` + Rust Log-Mel + `PANNs MobileNetV2 ONNX`.
+    Pre-analyze the audio track ONCE in O(1) streaming RAM via `ffmpeg` + Rust Log-Mel + `PANNs MobileNetV2 ONNX`.
     Returns sliding-window predictions plus `peak_times` (timestamps of strong foreground
     audio peaks so the video loop can also inspect the visual frame at those exact moments).
     """
-    pcm = extract_audio_pcm_ffmpeg(video_path, sample_rate=PANNS_SAMPLE_RATE)
-    if pcm is None or len(pcm) < PANNS_N_FFT:
-        return {"has_audio": False, "decoded_windows": [], "peak_times": [], "duration_sec": 0.0}
-
-    analyzer = get_panns_analyzer()
-    full_mel = compute_log_mel_spectrogram(pcm, sample_rate=PANNS_SAMPLE_RATE)  # [T_total, 64]
-    total_mel_frames = full_mel.shape[0]
-    total_audio_sec = len(pcm) / float(PANNS_SAMPLE_RATE)
     mel_fps = float(PANNS_SAMPLE_RATE) / float(PANNS_HOP_SIZE)
     win_mel = max(64, int(round(window_sec * mel_fps)))
+    win_samples = max(PANNS_N_FFT, int(round(window_sec * PANNS_SAMPLE_RATE)))
+    fg_peak_groups = {"explosion", "gunfire", "crash", "fire", "siren", "helicopter", "scream_shout", "crowd_sports"}
 
-    n_win = max(1, int(np.floor(max(0.0, total_audio_sec - window_sec) / hop_sec)) + 1)
-    win_starts_sec: List[float] = []
-    win_rms: List[float] = []
-    batch_mels = np.zeros((n_win, 1, win_mel, PANNS_N_MELS), dtype=np.float32)
-
-    for wi in range(n_win):
-        t0 = min(wi * hop_sec, max(0.0, total_audio_sec - window_sec))
-        win_starts_sec.append(t0)
-        s0 = int(round(t0 * PANNS_SAMPLE_RATE))
-        s1 = min(len(pcm), s0 + int(round(window_sec * PANNS_SAMPLE_RATE)))
-        seg_pcm = pcm[s0:s1]
-        win_rms.append(float(np.sqrt(np.mean(seg_pcm * seg_pcm))) if len(seg_pcm) > 0 else 0.0)
-
-        m0 = int(round(t0 * mel_fps))
-        m1 = min(total_mel_frames, m0 + win_mel)
-        chunk = full_mel[m0:m1]
-        if chunk.shape[0] < win_mel:
-            chunk = np.pad(chunk, ((0, win_mel - chunk.shape[0]), (0, 0)), mode="edge")
-        batch_mels[wi, 0] = chunk
-
-    all_probs = []
-    for start in range(0, n_win, 32):
-        all_probs.append(analyzer.predict_batch_logmel(batch_mels[start:start + 32]))
-    probs_mat = np.concatenate(all_probs, axis=0)
-
+    analyzer: Optional[PANNsAudioAnalyzer] = None
     decoded_windows: List[Dict[str, Any]] = []
     peak_times: List[float] = []
-    fg_peak_groups = {"explosion", "gunfire", "crash", "fire", "siren", "helicopter", "scream_shout", "crowd_sports"}
-    for wi in range(n_win):
-        dec = analyzer.decode_window_tags(probs_mat[wi], rms=win_rms[wi], top_k=3)
-        st_s = round(win_starts_sec[wi], 2)
-        en_s = round(min(total_audio_sec, win_starts_sec[wi] + window_sec), 2)
-        mid_s = round((st_s + en_s) / 2.0, 2)
-        dec["start_sec"] = st_s
-        dec["end_sec"] = en_s
-        dec["mid_sec"] = mid_s
-        decoded_windows.append(dec)
-        if not dec["is_silent"]:
-            if any(dec["groups"].get(g, 0.0) >= 0.28 for g in fg_peak_groups):
-                peak_times.append(mid_s)
+    total_audio_sec = 0.0
+    next_win_t = 0.0
+    had_any_audio = False
+
+    for chunk_start_sec, chunk_pcm in iter_audio_pcm_chunks_ffmpeg(
+        video_path,
+        sample_rate=PANNS_SAMPLE_RATE,
+        chunk_sec=20.0,
+        overlap_sec=max(window_sec, 2.0),
+    ):
+        if len(chunk_pcm) < PANNS_N_FFT:
+            continue
+        had_any_audio = True
+        chunk_dur = len(chunk_pcm) / float(PANNS_SAMPLE_RATE)
+        chunk_end_sec = chunk_start_sec + chunk_dur
+        total_audio_sec = max(total_audio_sec, chunk_end_sec)
+
+        if analyzer is None:
+            analyzer = get_panns_analyzer()
+
+        chunk_mel = compute_log_mel_spectrogram(chunk_pcm, sample_rate=PANNS_SAMPLE_RATE)
+        chunk_mel_frames = chunk_mel.shape[0]
+
+        win_starts_sec: List[float] = []
+        win_rms: List[float] = []
+        win_mels: List[np.ndarray] = []
+
+        while next_win_t + window_sec <= chunk_end_sec + 1e-6 or (not decoded_windows and not win_starts_sec and chunk_dur < window_sec):
+            local_t0 = max(0.0, next_win_t - chunk_start_sec)
+            s0 = int(round(local_t0 * PANNS_SAMPLE_RATE))
+            s1 = min(len(chunk_pcm), s0 + win_samples)
+            if s0 >= len(chunk_pcm):
+                break
+            seg_pcm = chunk_pcm[s0:s1]
+            rms_val = float(np.sqrt(np.mean(seg_pcm * seg_pcm))) if len(seg_pcm) > 0 else 0.0
+
+            m0 = int(round(local_t0 * mel_fps))
+            m1 = min(chunk_mel_frames, m0 + win_mel)
+            mel_slice = chunk_mel[m0:m1]
+            if mel_slice.shape[0] == 0:
+                break
+            if mel_slice.shape[0] < win_mel:
+                mel_slice = np.pad(mel_slice, ((0, win_mel - mel_slice.shape[0]), (0, 0)), mode="edge")
+
+            win_starts_sec.append(next_win_t)
+            win_rms.append(rms_val)
+            win_mels.append(mel_slice)
+            next_win_t += hop_sec
+            if chunk_dur < window_sec:
+                break
+
+        if not win_mels:
+            continue
+
+        batch_mels = np.stack(win_mels, axis=0)[:, None, :, :].astype(np.float32, copy=False)
+        all_probs = []
+        for start in range(0, len(win_mels), 32):
+            all_probs.append(analyzer.predict_batch_logmel(batch_mels[start:start + 32]))
+        probs_mat = np.concatenate(all_probs, axis=0)
+
+        for wi in range(len(win_starts_sec)):
+            dec = analyzer.decode_window_tags(probs_mat[wi], rms=win_rms[wi], top_k=3)
+            st_s = round(win_starts_sec[wi], 2)
+            en_s = round(min(total_audio_sec, win_starts_sec[wi] + window_sec), 2)
+            mid_s = round((st_s + en_s) / 2.0, 2)
+            dec["start_sec"] = st_s
+            dec["end_sec"] = en_s
+            dec["mid_sec"] = mid_s
+            decoded_windows.append(dec)
+            if not dec["is_silent"]:
+                if any(dec["groups"].get(g, 0.0) >= 0.28 for g in fg_peak_groups):
+                    peak_times.append(mid_s)
+
+    if not had_any_audio or not decoded_windows:
+        return {"has_audio": False, "decoded_windows": [], "peak_times": [], "duration_sec": 0.0}
 
     return {
         "has_audio": True,
