@@ -48,6 +48,7 @@ class VideoEncoder:
         scene_model: Optional[str] = None,
         enable_smolvlm2: Optional[bool] = None,
         enable_audio: bool = True,
+        adaptive_sampling: bool = True,
     ):
         from .config import load_settings, normalize_scene_model_name
         cfg = load_settings()
@@ -55,6 +56,7 @@ class VideoEncoder:
         self.cut_threshold = cut_threshold
         self.semantic_only = semantic_only
         self.enable_audio = bool(enable_audio)
+        self.adaptive_sampling = bool(adaptive_sampling)
         default_fps = float(cfg.get("sample_fps", 2.0))
         self.sample_fps = (sample_fps if sample_fps is not None else default_fps) if semantic_only else sample_fps
         min_sc = max(2, int(round(self.sample_fps))) if (semantic_only and self.sample_fps) else 24
@@ -70,12 +72,13 @@ class VideoEncoder:
         self._v02_encoder = IMGSTDEncoder(version="V02", compression_level=1)
 
     def _prepare_frame_stream(self, video_input: Union[str, List[np.ndarray], np.ndarray]) -> Dict[str, Any]:
-        """Loads video stream using PyAV / OpenCV with O(1) constant memory consumption."""
+        """Loads video stream via OpenCV + ffmpeg with O(1) constant memory consumption."""
         return FastMediaReader.stream_video(
             video_input,
             target_fps=self.sample_fps if self.semantic_only else None,
             max_frames=self.max_frames,
-            extract_audio=not self.semantic_only
+            extract_audio=not self.semantic_only,
+            adaptive_sampling=(self.semantic_only and self.adaptive_sampling),
         )
 
     def _close_gop(
@@ -175,7 +178,9 @@ class VideoEncoder:
         else:
             audio_display = str(has_audio)
 
-        print(f"[*] Stream initialized: {w}x{h} @ {fps:.2f} FPS | Audio: {audio_display}{mode_tag}", flush=True)
+        from .config import get_active_ort_provider
+        ort_ep = get_active_ort_provider()
+        print(f"[*] Stream initialized: {w}x{h} @ {fps:.3f} FPS | Audio: {audio_display} | ORT: {ort_ep}{mode_tag}", flush=True)
 
         tmp_gop_path: Optional[str] = f"{output_path}.gop.tmp" if (output_path and not self.semantic_only) else None
         tmp_gop_file = open(tmp_gop_path, "wb") if tmp_gop_path else None
@@ -550,7 +555,7 @@ class VideoEncoder:
             # Header template with 10-digit fixed format
             hdr_template = (
                 "[VID_HDR]\n"
-                f"W:{w}|H:{h}|C:{c}|FPS:{fps:.1f}|TOTAL_FRAMES:{total_frames}|DURATION:{duration_sec:.2f}s\n"
+                f"W:{w}|H:{h}|C:{c}|FPS:{fps:.3f}|TOTAL_FRAMES:{total_frames}|DURATION:{duration_sec:.2f}s\n"
                 f"GOP_SIZE:{self.gop_size}|TOTAL_GOPS:{total_gops}|SCENE_COUNT:{scene_count}{mode_line}\n"
                 "TIMELINE_OFFSET:{timeline_offset:010d}|TIMELINE_LEN:{timeline_len:010d}\n"
                 "GOP_TABLE_OFFSET:{gop_table_offset:010d}|GOP_TABLE_LEN:{gop_table_len:010d}\n"
@@ -650,7 +655,7 @@ class VideoEncoder:
                 try:
                     os.remove(tmp_gop_path)
                 except Exception as exc:
-                    logger.warning("SmolVLM2 clip captioning failed (%s); keeping MobileCLIP2/heuristic context.", exc)
+                    logger.warning("Failed to remove temporary GOP file '%s' (%s).", tmp_gop_path, exc)
 
         t_elapsed = (time.perf_counter() - t_start) * 1000.0
 
@@ -1496,6 +1501,7 @@ def encode_video_to_vidstd(
     scene_model: Optional[str] = None,
     enable_smolvlm2: Optional[bool] = None,
     enable_audio: bool = True,
+    adaptive_sampling: bool = True,
 ) -> Tuple[str, Dict[str, Any]]:
     encoder = VideoEncoder(
         gop_size=gop_size,
@@ -1505,6 +1511,7 @@ def encode_video_to_vidstd(
         scene_model=scene_model,
         enable_smolvlm2=enable_smolvlm2,
         enable_audio=enable_audio,
+        adaptive_sampling=adaptive_sampling,
     )
     return encoder.encode(video_input, output_path=output_path)
 

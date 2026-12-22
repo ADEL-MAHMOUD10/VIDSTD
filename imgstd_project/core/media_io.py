@@ -28,7 +28,8 @@ class FastMediaReader:
         video_input: Union[str, List[np.ndarray], np.ndarray],
         target_fps: Optional[float] = None,
         max_frames: Optional[int] = None,
-        extract_audio: bool = True
+        extract_audio: bool = True,
+        adaptive_sampling: bool = False,
     ) -> Dict[str, Any]:
         """
         Streams video frames one-by-one with O(1) constant memory consumption.
@@ -74,6 +75,7 @@ class FastMediaReader:
             target_fps=target_fps,
             max_frames=max_frames,
             extract_audio=extract_audio,
+            adaptive_sampling=adaptive_sampling,
         )
 
     @classmethod
@@ -114,6 +116,7 @@ class FastMediaReader:
         target_fps: Optional[float] = None,
         max_frames: Optional[int] = None,
         extract_audio: bool = True,
+        adaptive_sampling: bool = False,
     ) -> Dict[str, Any]:
         """Reads video frames via OpenCV and extracts audio stream via `ffmpeg` (zero PyAV)."""
         cap = cv2.VideoCapture(video_path)
@@ -125,6 +128,7 @@ class FastMediaReader:
         opened = cap.isOpened() and w > 0 and h > 0
         cap.release()
         sample_step = max(1, int(round(fps / target_fps))) if (target_fps and 0 < target_fps < fps) else 1
+        use_adaptive = bool(adaptive_sampling) and sample_step > 1
 
         has_audio = False
         audio_bytes = None
@@ -137,9 +141,15 @@ class FastMediaReader:
                 vcap = cv2.VideoCapture(video_path)
                 raw_idx = 0
                 yielded = 0
+                probe_step = max(1, sample_step // 3) if use_adaptive else sample_step
+                max_static_gap = max(sample_step * 2, int(round(fps * 2.0)))
+                last_emit_idx = -1
+                last_emit_thumb: Optional[np.ndarray] = None
                 try:
                     while vcap.isOpened():
-                        if sample_step > 1 and raw_idx != 0 and (raw_idx % sample_step != 0):
+                        is_tick = (raw_idx == 0) or (raw_idx % sample_step == 0)
+                        is_probe = use_adaptive and (raw_idx % probe_step == 0)
+                        if not is_tick and not is_probe:
                             if not vcap.grab():
                                 break
                             raw_idx += 1
@@ -147,7 +157,29 @@ class FastMediaReader:
                         ret, bgr = vcap.read()
                         if not ret:
                             break
+                        if use_adaptive and raw_idx != 0 and last_emit_thumb is not None:
+                            gray_thumb = cv2.resize(bgr, (64, 36), interpolation=cv2.INTER_NEAREST)
+                            if gray_thumb.ndim == 3:
+                                gray_thumb = cv2.cvtColor(gray_thumb, cv2.COLOR_BGR2GRAY)
+                            diff = float(np.mean(np.abs(gray_thumb.astype(np.int16) - last_emit_thumb.astype(np.int16))))
+                            if is_tick:
+                                if diff < 1.5 and (raw_idx - last_emit_idx) < max_static_gap:
+                                    raw_idx += 1
+                                    continue
+                            else:
+                                # Intermediate probe: only emit immediately on sharp cut / flash / slide change
+                                if diff < 28.0:
+                                    raw_idx += 1
+                                    continue
+                            last_emit_thumb = gray_thumb
+                        elif use_adaptive:
+                            gray_thumb = cv2.resize(bgr, (64, 36), interpolation=cv2.INTER_NEAREST)
+                            if gray_thumb.ndim == 3:
+                                gray_thumb = cv2.cvtColor(gray_thumb, cv2.COLOR_BGR2GRAY)
+                            last_emit_thumb = gray_thumb
+
                         rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+                        last_emit_idx = raw_idx
                         yield raw_idx, rgb, (raw_idx == 0)
                         raw_idx += 1
                         yielded += 1
@@ -163,6 +195,7 @@ class FastMediaReader:
                 "channels": 3,
                 "estimated_frames": total_est,
                 "sample_step": sample_step,
+                "adaptive_sampling": use_adaptive,
                 "has_audio": has_audio,
                 "audio_bytes": audio_bytes,
                 "audio_format": audio_format,
