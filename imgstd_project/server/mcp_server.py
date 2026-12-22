@@ -798,6 +798,66 @@ def inspect_vidstd_timeframe_tool(
     return inspect_vidstd_timeframe(_resolve_vidstd_source(vidstd_path), start_sec=start_sec, end_sec=end_sec)
 
 
+@mcp.tool()
+def index_media_library_tool(folder_path: str, recursive: bool = True) -> Dict[str, Any]:
+    """
+    Indexes all `.vidstd` and `.imgstd` files inside a sandbox-contained folder
+    into a sandboxed SQLite FTS5 database (`<sandbox>/.imgstd_library_fts.db`).
+
+    Args:
+        folder_path: Sandbox-contained directory containing .vidstd / .imgstd files.
+        recursive: Whether to scan subdirectories recursively.
+    """
+    from imgstd_project.core.library_index import index_media_directory
+
+    safe_dir = resolve_sandbox_path(folder_path, must_exist=False)
+    if not os.path.isdir(safe_dir):
+        raise FileNotFoundError(f"Directory not found inside sandbox: {folder_path}")
+    db_path = os.path.join(get_sandbox_root(), ".imgstd_library_fts.db")
+    return index_media_directory(safe_dir, db_path=db_path, recursive=recursive)
+
+
+@mcp.tool()
+def search_media_library_tool(
+    query: str,
+    folder_path: Optional[str] = None,
+    limit: int = 20,
+    layer: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Fast BM25-ranked SQLite FTS5 search across indexed `.vidstd` and `.imgstd` files
+    strictly contained inside IMGSTD_SANDBOX_ROOT.
+
+    Args:
+        query: Search query string (English or Arabic).
+        folder_path: Optional sandbox folder to refresh the index from before searching.
+        limit: Max number of matches to return (1..200).
+        layer: Optional layer filter ('SCENE', 'TXT', 'AUD_EVT', 'TRK', 'OBJ').
+    """
+    from imgstd_project.core.library_index import index_media_directory, search_media_library
+
+    sandbox = get_sandbox_root()
+    db_path = os.path.join(sandbox, ".imgstd_library_fts.db")
+    if folder_path:
+        safe_dir = resolve_sandbox_path(folder_path, must_exist=False)
+        if not os.path.isdir(safe_dir):
+            raise FileNotFoundError(f"Directory not found inside sandbox: {folder_path}")
+        index_media_directory(safe_dir, db_path=db_path, recursive=True)
+
+    res = search_media_library(query, db_path=db_path, limit=limit, layer=layer)
+    filtered = []
+    for hit in res.get("results", []):
+        real_hit = os.path.realpath(hit["file_path"])
+        try:
+            if os.path.commonpath([sandbox, real_hit]) == sandbox:
+                filtered.append(hit)
+        except ValueError:
+            continue
+    res["results"] = filtered
+    res["total_hits"] = len(filtered)
+    return res
+
+
 def main():
     """CLI entry point for the IMGSTD/VIDSTD MCP server."""
     mcp.run()

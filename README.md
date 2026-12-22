@@ -196,6 +196,18 @@ vidstd decode "photo.imgstd" -o "restored.png"
 vidstd roundtrip "photo.jpg"
 ```
 
+### Multi-Video / Media Library Search (SQLite FTS5) & Updates
+
+```bash
+# Index a folder of .vidstd/.imgstd files incrementally and search in < 10 ms:
+vidstd index "./media_refs"
+vidstd search "explosion" --layer AUD_EVT --llm
+
+# Check environment & GPU status, or update code without re-downloading weights:
+vidstd doctor
+vidstd update
+```
+
 *(Note: `vidstd` and `imgstd` are identical aliases.)*
 
 ---
