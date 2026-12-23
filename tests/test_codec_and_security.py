@@ -2208,3 +2208,63 @@ class TestSecurityReviewHardening:
         assert metrics["transcript_segments_count"] == 1
         assert "Recovered safely" in code
         assert metrics["timing_breakdown_ms"]["transcript_parallel"] is False
+
+    def test_dark_cinema_cut_and_long_scene_keyframe_refresh(self, monkeypatch):
+        import numpy as np
+        from imgstd_project.core.video_tracker import SceneCutDetector
+        from imgstd_project.core import video_codec as vc_mod
+
+        # 1. Dark-cinema hard cut: MAD ~24 (below bright threshold 38) with color histogram collapse
+        det = SceneCutDetector(cut_threshold=38.0, min_scene_len=2)
+        dark_red = np.full((64, 64, 3), (60, 15, 15), dtype=np.uint8)
+        dark_blue = np.full((64, 64, 3), (15, 20, 65), dtype=np.uint8)
+        dark_red_slight_move = np.full((64, 64, 3), (60, 15, 15), dtype=np.uint8)
+        dark_red_slight_move[:, 20:44] = (75, 20, 20)
+
+        assert det.evaluate(dark_red, None)[0] == "I"
+        assert det.evaluate(dark_red_slight_move, dark_red)[0] == "P"
+        assert det.evaluate(dark_red_slight_move, dark_red_slight_move)[0] == "S"
+        dec_dark_cut, mad_dark = det.evaluate(dark_blue, dark_red_slight_move)
+        assert dec_dark_cut == "CUT" and 18.0 <= mad_dark < 38.0
+
+        # 2. Long continuous scene (>10s drift) triggers intra-scene refresh keyframe
+        # without splitting the scene and without overwriting opening context.
+        # Same scene hue with gradual brightness shift (stays P for SceneCutDetector, drifts >=18 vs frame 0).
+        seq = [
+            (0, np.full((64, 64, 3), 100, dtype=np.uint8), True),
+            (120, np.full((64, 64, 3), 112, dtype=np.uint8), False),
+            (260, np.full((64, 64, 3), 124, dtype=np.uint8), False),  # 10.8s later, cumulative drift=24 >= 18!
+            (380, np.full((64, 64, 3), 124, dtype=np.uint8), False),  # static -> no extra refresh
+        ]
+        monkeypatch.setattr(
+            vc_mod.FastMediaReader,
+            "stream_video",
+            staticmethod(
+                lambda *a, **kw: {
+                    "fps": 24.0,
+                    "width": 64,
+                    "height": 64,
+                    "channels": 3,
+                    "estimated_frames": 381,
+                    "sample_step": 12,
+                    "has_audio": False,
+                    "backend": "in_memory",
+                    "generator": lambda: iter(seq),
+                }
+            ),
+        )
+        monkeypatch.setattr(vc_mod, "inspect_imgstd", lambda _c: {
+            "regions": [], "texts": [], "scene_description": "Opening scene label", "scene_summary": "Opening scene label",
+        })
+        enc = vc_mod.VideoEncoder(semantic_only=True, sample_fps=2.0, enable_audio=False, enable_smolvlm2=False, extract_subtitles=False)
+        enc_calls = []
+
+        def _fake_v04(frame, include_residuals=False):
+            enc_calls.append(int(frame[0, 0, 0]))
+            return "IMGSTD::V04\n", {"scene_confidence": 0.9}
+
+        monkeypatch.setattr(enc._v04_encoder, "encode", _fake_v04)
+        _, metrics = enc.encode("virtual.mp4")
+        assert metrics["scene_count"] == 1
+        assert metrics["i_frames"] == 2
+        assert enc_calls == [100, 124]

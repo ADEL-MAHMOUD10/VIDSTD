@@ -135,6 +135,23 @@ class SceneCutDetector:
         cv2.normalize(hb, hb)
         return float(cv2.compareHist(ha, hb, cv2.HISTCMP_CORREL))
 
+    def _is_cut_candidate(self, curr_u8: np.ndarray, prev_u8: np.ndarray, mad: float) -> bool:
+        """Evaluates both bright hard cuts and dark/cinematic color-shift cuts."""
+        if self._frames_since_last_cut < self.min_scene_len:
+            return False
+        if mad >= self.cut_threshold:
+            if self.min_scene_len == 0 or mad >= 65.0 or self._hist_correlation(curr_u8, prev_u8) < 0.78:
+                return True
+        # Dark/moody cinema hard cut (e.g. dimly lit room -> different dimly lit shot):
+        # raw MAD stays around 18-35, but color histogram correlation collapses.
+        # Scales with cut_threshold so callers raising cut_threshold keep full control.
+        dark_min_mad = max(18.0, self.cut_threshold * 0.45)
+        if self.min_scene_len > 0 and mad >= dark_min_mad:
+            mean_luma = 0.5 * (float(np.mean(curr_u8)) + float(np.mean(prev_u8)))
+            if mean_luma < 85.0 and self._hist_correlation(curr_u8, prev_u8) < 0.50:
+                return True
+        return False
+
     def evaluate(self, curr_frame: np.ndarray, prev_frame: Optional[np.ndarray]) -> Tuple[str, float]:
         """
         Evaluates frame change against preceding frame.
@@ -158,10 +175,10 @@ class SceneCutDetector:
             )
             if is_exact:
                 return "S", 0.0
-            if mad >= self.cut_threshold and self._frames_since_last_cut >= self.min_scene_len:
+            if (mad >= self.cut_threshold or (self.min_scene_len > 0 and mad >= 18.0)) and self._frames_since_last_cut >= self.min_scene_len:
                 curr_u8 = cv2.resize(curr_frame, (64, 64), interpolation=cv2.INTER_NEAREST)
                 prev_u8 = cv2.resize(prev_frame, (64, 64), interpolation=cv2.INTER_NEAREST)
-                if self.min_scene_len == 0 or mad >= 65.0 or self._hist_correlation(curr_u8, prev_u8) < 0.78:
+                if self._is_cut_candidate(curr_u8, prev_u8, mad):
                     self._frames_since_last_cut = 0
                     return "CUT", mad
             return "P", mad
@@ -173,10 +190,9 @@ class SceneCutDetector:
         if mad == 0.0 and np.array_equal(curr_frame, prev_frame):
             return "S", 0.0
 
-        if mad >= self.cut_threshold and self._frames_since_last_cut >= self.min_scene_len:
-            if self.min_scene_len == 0 or mad >= 65.0 or self._hist_correlation(curr_u8, prev_u8) < 0.78:
-                self._frames_since_last_cut = 0
-                return "CUT", mad
+        if self._is_cut_candidate(curr_u8, prev_u8, mad):
+            self._frames_since_last_cut = 0
+            return "CUT", mad
 
         return "P", mad
 

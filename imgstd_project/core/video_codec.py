@@ -284,6 +284,11 @@ class VideoEncoder:
         scene_audio_peak_frame: Optional[np.ndarray] = None
         scene_audio_peak_candidates: List[Tuple[float, int, np.ndarray]] = []
         peak_min_gap_frames = max(1, int(round(fps * 0.45)))
+        sample_step_est = int(media_info.get("sample_step", 1) or 1)
+        last_kf_f = -1
+        last_kf_thumb: Optional[np.ndarray] = None
+        kf_drift_min_frames = max(sample_step_est * 4, int(round(fps * 10.0)))
+        kf_max_interval_frames = max(kf_drift_min_frames, int(round(fps * 25.0)))
 
         def _push_peak_candidate(
             candidates: List[Tuple[float, int, np.ndarray]],
@@ -472,7 +477,19 @@ class VideoEncoder:
                 _record_scene_burst_frame(frame)
 
                 if self.semantic_only:
-                    if f_idx == 0 or is_scene_cut:
+                    is_refresh_kf = False
+                    curr_kf_thumb: Optional[np.ndarray] = None
+                    if not (f_idx == 0 or is_scene_cut) and last_kf_f >= 0 and last_kf_thumb is not None:
+                        gap_kf = f_idx - last_kf_f
+                        if gap_kf >= kf_drift_min_frames:
+                            curr_kf_thumb = cv2.resize(frame, (64, 36), interpolation=cv2.INTER_NEAREST)
+                            if curr_kf_thumb.ndim == 3:
+                                curr_kf_thumb = cv2.cvtColor(curr_kf_thumb, cv2.COLOR_RGB2GRAY)
+                            kf_diff = float(np.mean(np.abs(curr_kf_thumb.astype(np.int16) - last_kf_thumb.astype(np.int16))))
+                            if (kf_diff >= 18.0) or (gap_kf >= kf_max_interval_frames and kf_diff >= 5.0):
+                                is_refresh_kf = True
+
+                    if f_idx == 0 or is_scene_cut or is_refresh_kf:
                         i_frame_count += 1
                         if keyframe_fetcher is not None:
                             _tkf0 = time.perf_counter()
@@ -482,16 +499,23 @@ class VideoEncoder:
                             kf_frame = frame
                         _tvs0 = time.perf_counter()
                         v_code, enc_metrics = self._v04_encoder.encode(kf_frame, include_residuals=False)
-                        scene_open_conf = float(enc_metrics.get("scene_confidence", 0.0))
+                        if not is_refresh_kf:
+                            scene_open_conf = float(enc_metrics.get("scene_confidence", 0.0))
                         insp = inspect_imgstd(v_code)
                         tracker.register_keyframe(
                             frame_idx=f_idx,
                             regions=insp.get("regions", []),
                             texts=insp.get("texts", []),
-                            scene_summary=insp.get("scene_description") or insp.get("scene_summary", ""),
+                            scene_summary="" if is_refresh_kf else (insp.get("scene_description") or insp.get("scene_summary", "")),
                             frame_width=w
                         )
                         t_vision_ms += (time.perf_counter() - _tvs0) * 1000.0
+                        last_kf_f = f_idx
+                        if curr_kf_thumb is None:
+                            curr_kf_thumb = cv2.resize(frame, (64, 36), interpolation=cv2.INTER_NEAREST)
+                            if curr_kf_thumb.ndim == 3:
+                                curr_kf_thumb = cv2.cvtColor(curr_kf_thumb, cv2.COLOR_RGB2GRAY)
+                        last_kf_thumb = curr_kf_thumb
                     else:
                         p_frame_count += 1
                         _tk0 = time.perf_counter()
