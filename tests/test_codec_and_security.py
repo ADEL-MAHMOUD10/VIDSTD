@@ -2333,3 +2333,44 @@ class TestSecurityReviewHardening:
         err = capsys.readouterr().err
         assert "Cancelled by user (Ctrl+C)" in err
         assert "Traceback" not in err
+
+    def test_dml_yolo_auto_benchmark_and_cpu_smolvlm2_guards(self, monkeypatch):
+        import time as _t
+        import onnxruntime as ort
+        from imgstd_project.core import extractor as ext_mod
+
+        class FakeInput:
+            name = "images"
+
+        class FakeSess:
+            def __init__(self, prov, delay_s):
+                self._prov = prov
+                self._delay = delay_s
+
+            def get_providers(self):
+                return [self._prov]
+
+            def get_inputs(self):
+                return [FakeInput()]
+
+            def run(self, *_a, **_kw):
+                _t.sleep(self._delay)
+                return []
+
+        # 1. On CUDA host, _select_faster_dml_or_cpu_session returns session untouched without benchmarking
+        cuda_sess = FakeSess("CUDAExecutionProvider", 0.05)
+        assert ext_mod._select_faster_dml_or_cpu_session("fake.onnx", cuda_sess) is cuda_sess
+
+        # 2. On slow DML iGPU (40ms) vs fast CPU (1ms), picks CPU session
+        slow_dml = FakeSess("DmlExecutionProvider", 0.04)
+        fast_cpu = FakeSess("CPUExecutionProvider", 0.001)
+        monkeypatch.setattr(ort, "InferenceSession", lambda *a, **kw: fast_cpu)
+        chosen_igpu = ext_mod._select_faster_dml_or_cpu_session("fake.onnx", slow_dml)
+        assert chosen_igpu is fast_cpu
+
+        # 3. On fast discrete AMD DML GPU (1ms) vs slower CPU (40ms), keeps DML session
+        fast_dml = FakeSess("DmlExecutionProvider", 0.001)
+        slow_cpu = FakeSess("CPUExecutionProvider", 0.04)
+        monkeypatch.setattr(ort, "InferenceSession", lambda *a, **kw: slow_cpu)
+        chosen_dgpu = ext_mod._select_faster_dml_or_cpu_session("fake.onnx", fast_dml)
+        assert chosen_dgpu is fast_dml

@@ -115,11 +115,52 @@ class BaseSemanticExtractor(ABC):
 _CACHED_YOLO_MODEL = None
 
 
+def _select_faster_dml_or_cpu_session(onnx_path: str, dml_sess: Any) -> Any:
+    """
+    DirectML (`DmlExecutionProvider`) can be faster than CPU on discrete AMD/Intel GPUs
+    but 2-3x slower than CPU on integrated laptop GPUs for YOLO11n-seg's mask ops.
+    Runs a quick 1-shot warmup + timed inference (~200-350 ms once) and keeps the faster session.
+    Untouched on CUDA, ROCm, CoreML, and CPU-only hosts.
+    """
+    try:
+        provs = dml_sess.get_providers() if hasattr(dml_sess, "get_providers") else []
+        if not provs or provs[0] != "DmlExecutionProvider":
+            return dml_sess
+        import time as _time
+        import onnxruntime as ort
+
+        inp_name = dml_sess.get_inputs()[0].name
+        dummy = np.zeros((1, 3, 640, 640), dtype=np.float32)
+
+        dml_sess.run(None, {inp_name: dummy})
+        t0 = _time.perf_counter()
+        dml_sess.run(None, {inp_name: dummy})
+        dml_ms = (_time.perf_counter() - t0) * 1000.0
+
+        so = ort.SessionOptions()
+        so.log_severity_level = 3
+        cpu_sess = ort.InferenceSession(onnx_path, sess_options=so, providers=["CPUExecutionProvider"])
+        cpu_inp = cpu_sess.get_inputs()[0].name
+        cpu_sess.run(None, {cpu_inp: dummy})
+        t1 = _time.perf_counter()
+        cpu_sess.run(None, {cpu_inp: dummy})
+        cpu_ms = (_time.perf_counter() - t1) * 1000.0
+
+        if cpu_ms < dml_ms:
+            logger.debug("YOLO11n-seg auto-bench: CPU (%.1f ms) faster than DML (%.1f ms); using CPU.", cpu_ms, dml_ms)
+            return cpu_sess
+        logger.debug("YOLO11n-seg auto-bench: DML (%.1f ms) faster than CPU (%.1f ms); keeping DML.", dml_ms, cpu_ms)
+        return dml_sess
+    except Exception:
+        return dml_sess
+
+
 class OpenCVDNNYoloSeg:
     """
     Ultra-fast ONNX runner for YOLO11-seg models via `create_ort_session()` (uses
     CUDA / DirectML / ROCm GPU when available, falling back to ORT CPU and OpenCV DNN).
-    Zero PyTorch / Ultralytics dependencies, using aspect-ratio preserving letterboxing.
+    On DirectML hosts, auto-benchmarks DML vs CPU once so integrated GPUs pick CPU while
+    fast discrete AMD/Intel GPUs keep DML. Zero PyTorch / Ultralytics dependencies.
     """
     def __init__(self, onnx_path: str = "yolo11n-seg.onnx"):
         self._ort_session = None
@@ -128,6 +169,7 @@ class OpenCVDNNYoloSeg:
         try:
             from .config import create_ort_session
             sess = create_ort_session(onnx_path)
+            sess = _select_faster_dml_or_cpu_session(onnx_path, sess)
             self._ort_session = sess
             self._ort_input_name = sess.get_inputs()[0].name
         except Exception as exc:

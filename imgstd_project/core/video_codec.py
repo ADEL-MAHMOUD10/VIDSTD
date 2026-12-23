@@ -244,10 +244,15 @@ class VideoEncoder:
             and os.path.exists(video_input)
             and (self.extract_subtitles or self.enable_stt)
         )
+        has_fast_discrete_gpu = ort_ep in ("CUDAExecutionProvider", "ROCMExecutionProvider")
         if want_transcript:
             no_par = os.environ.get("IMGSTD_NO_PARALLEL", "").strip().lower() in ("1", "true", "yes")
             par_stt_env = os.environ.get("IMGSTD_PARALLEL_STT", "").strip().lower()
             allow_par_stt = (not no_par) and (par_stt_env not in ("0", "false", "no"))
+            # Avoid CPU thread-thrashing when BOTH SmolVLM2 and faster-whisper run on CPU cores.
+            # On CUDA/ROCm GPUs, or when SmolVLM2 is OFF (or subtitles-only), keep full parallel overlap.
+            if self.enable_stt and self.enable_smolvlm2 and not has_fast_discrete_gpu:
+                allow_par_stt = False
             cpu_cores = os.cpu_count() or 2
             stt_pkg_ready = True
             if self.enable_stt:
@@ -358,9 +363,13 @@ class VideoEncoder:
             peak_notes = [f"[Peak @ {t_s:.2f}s: {ev}]" for t_s, ev in selected_notes]
 
             sc_dur = max(0, scene_end_f - scene_start_f) / max(1.0, fps)
+            # On CUDA/ROCm GPUs run SmolVLM2 on all qualifying scenes (even < 2s action flashes);
+            # on CPU/DirectML skip micro-cuts (< 2.0s) which still keep full YOLO + OCR + CLIP + PANNs.
+            min_vlm_dur = 0.0 if has_fast_discrete_gpu else 2.0
             should_run_vlm = (
                 self.enable_smolvlm2
                 and len(scene_burst_frames) >= 2
+                and sc_dur >= min_vlm_dur
                 and (scene_open_conf < 0.22 or scene_peak_mad >= 20.0 or sc_dur >= 3.0)
             )
             if should_run_vlm:
