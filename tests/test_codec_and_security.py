@@ -1433,6 +1433,47 @@ class TestSecurityReviewHardening:
         assert ready["model_id"] == "faster-whisper-tiny"
         assert "ready" in ready["status"]
 
+    def test_windows_update_renames_locked_launcher_and_rolls_back_on_failure(self, monkeypatch, tmp_path):
+        import argparse
+        import subprocess
+        import sys
+        from imgstd_project import cli as cli_mod
+
+        scripts_dir = tmp_path / "Scripts"
+        scripts_dir.mkdir()
+        exe = scripts_dir / "vidstd.exe"
+        exe.write_bytes(b"old-launcher")
+        stale = scripts_dir / "vidstd.exe.old.99999"
+        stale.write_bytes(b"stale")
+
+        monkeypatch.setattr(cli_mod.os, "name", "nt")
+        # Pass path without `.exe` suffix to match real Windows console-script argv[0]
+        monkeypatch.setattr(sys, "argv", [str(scripts_dir / "vidstd"), "update"])
+
+        # 1. Failed update restores original vidstd.exe cleanly
+        def fake_fail(cmd, **kwargs):
+            return subprocess.CompletedProcess(cmd, returncode=2)
+
+        monkeypatch.setattr(subprocess, "run", fake_fail)
+        with pytest.raises(RuntimeError, match="exit 2"):
+            cli_mod.cmd_update(argparse.Namespace(url="https://example.invalid/main.zip", with_deps=False))
+        assert exe.exists()
+        assert exe.read_bytes() == b"old-launcher"
+        assert not stale.exists()
+
+        # 2. Successful update leaves newly written vidstd.exe in place and cleans backup
+        def fake_ok(cmd, **kwargs):
+            if "--version" in cmd:
+                return subprocess.CompletedProcess(cmd, returncode=0, stdout="1.0.0\n", stderr="")
+            exe.write_bytes(b"new-launcher")
+            return subprocess.CompletedProcess(cmd, returncode=0)
+
+        monkeypatch.setattr(subprocess, "run", fake_ok)
+        cli_mod.cmd_update(argparse.Namespace(url="https://example.invalid/main.zip", with_deps=False))
+        assert exe.exists()
+        assert exe.read_bytes() == b"new-launcher"
+        assert not (scripts_dir / "vidstd.exe.old").exists()
+
     def test_stt_panns_guided_speech_windows_prevent_gap_collapse(self, monkeypatch, tmp_path):
         import sys
         import types

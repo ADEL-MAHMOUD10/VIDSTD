@@ -501,6 +501,47 @@ def cmd_setup(args):
     print("    - Run `vidstd doctor` anytime to verify environment & acceleration status.")
 
 
+def _windows_rename_locked_launcher_aside(argv0: str) -> tuple:
+    """
+    On Windows, NTFS blocks deleting a running `Scripts/vidstd.exe` stub (`os error 5`),
+    but allows renaming it out of the way so `uv`/`pip` can install the replacement cleanly.
+    Returns `(orig_exe, backup_path)` if renamed, otherwise `(None, None)`.
+    """
+    if os.name != "nt" or not argv0:
+        return None, None
+    exe = os.path.abspath(argv0)
+    if not exe.lower().endswith(".exe") and os.path.isfile(exe + ".exe"):
+        exe = exe + ".exe"
+    base_name = os.path.basename(exe).lower()
+    if base_name not in {"vidstd.exe", "imgstd.exe", "imgstd-mcp.exe"} or not os.path.isfile(exe):
+        return None, None
+
+    scripts_dir = os.path.dirname(exe)
+    try:
+        for fn in os.listdir(scripts_dir):
+            fn_low = fn.lower()
+            if any(fn_low.startswith(f"{stub}.old") for stub in ("vidstd.exe", "imgstd.exe", "imgstd-mcp.exe")):
+                try:
+                    os.remove(os.path.join(scripts_dir, fn))
+                except OSError:
+                    pass
+    except OSError:
+        pass
+
+    backup = f"{exe}.old"
+    if os.path.exists(backup):
+        try:
+            os.remove(backup)
+        except OSError:
+            backup = f"{exe}.old.{os.getpid()}"
+
+    try:
+        os.rename(exe, backup)
+        return exe, backup
+    except OSError:
+        return None, None
+
+
 def cmd_update(args):
     """Upgrades the installed imgstd/vidstd package from GitHub without re-downloading weights or heavy dependencies."""
     import shutil
@@ -522,9 +563,24 @@ def cmd_update(args):
         cmd.append(archive_url)
 
     print(f"[*] Updating IMGSTD / VIDSTD from {archive_url}...")
-    res = subprocess.run(cmd, check=False)
-    if res.returncode != 0:
-        raise RuntimeError(f"Update failed (exit {res.returncode}).")
+    orig_exe, backup_exe = _windows_rename_locked_launcher_aside(sys.argv[0] if sys.argv else "")
+    res = None
+    try:
+        res = subprocess.run(cmd, check=False)
+        if res.returncode != 0:
+            raise RuntimeError(f"Update failed (exit {res.returncode}).")
+    finally:
+        if orig_exe and backup_exe and os.path.exists(backup_exe):
+            if not os.path.exists(orig_exe):
+                try:
+                    os.rename(backup_exe, orig_exe)
+                except OSError:
+                    pass
+            elif res is not None and res.returncode == 0:
+                try:
+                    os.remove(backup_exe)
+                except OSError:
+                    pass
 
     ver_res = subprocess.run([sys.executable, "-m", "imgstd_project.cli", "--version"], capture_output=True, text=True)
     ver_str = (ver_res.stdout or ver_res.stderr).strip() or __version__
