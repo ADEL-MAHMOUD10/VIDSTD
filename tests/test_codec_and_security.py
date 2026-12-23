@@ -2227,14 +2227,14 @@ class TestSecurityReviewHardening:
         dec_dark_cut, mad_dark = det.evaluate(dark_blue, dark_red_slight_move)
         assert dec_dark_cut == "CUT" and 18.0 <= mad_dark < 38.0
 
-        # 2. Long continuous scene (>10s drift) triggers intra-scene refresh keyframe
+        # 2. Long continuous scene (>25s drift) triggers intra-scene refresh keyframe
         # without splitting the scene and without overwriting opening context.
-        # Same scene hue with gradual brightness shift (stays P for SceneCutDetector, drifts >=18 vs frame 0).
+        # Same scene hue with gradual brightness shift (stays P for SceneCutDetector, drifts >=22 vs frame 0).
         seq = [
             (0, np.full((64, 64, 3), 100, dtype=np.uint8), True),
-            (120, np.full((64, 64, 3), 112, dtype=np.uint8), False),
-            (260, np.full((64, 64, 3), 124, dtype=np.uint8), False),  # 10.8s later, cumulative drift=24 >= 18!
-            (380, np.full((64, 64, 3), 124, dtype=np.uint8), False),  # static -> no extra refresh
+            (300, np.full((64, 64, 3), 112, dtype=np.uint8), False),
+            (624, np.full((64, 64, 3), 124, dtype=np.uint8), False),  # 26.0s later, cumulative drift=24 >= 22!
+            (960, np.full((64, 64, 3), 124, dtype=np.uint8), False),  # static -> no extra refresh
         ]
         monkeypatch.setattr(
             vc_mod.FastMediaReader,
@@ -2245,7 +2245,7 @@ class TestSecurityReviewHardening:
                     "width": 64,
                     "height": 64,
                     "channels": 3,
-                    "estimated_frames": 381,
+                    "estimated_frames": 961,
                     "sample_step": 12,
                     "has_audio": False,
                     "backend": "in_memory",

@@ -1671,6 +1671,33 @@ class YoloWorldSemanticExtractor(BaseSemanticExtractor):
             return results, label_map, color_lut, texts
 
         # 4. Fallback chain (abstract / solid / non-object images -> honest BG)
+        # Skip redundant YOLO11n-seg and RapidOCR inside fallback_extractor when we already ran them.
+        if not self._custom_classes_provided:
+            label_map = np.ones((h_orig, w_orig), dtype=np.uint8)
+            color_lut = np.zeros((256, c), dtype=np.uint8)
+            bg_col = _fast_masked_median_color(image, np.ones((h_orig, w_orig), dtype=bool), c)
+            color_lut[1] = bg_col
+            bg_cls = "0206" if is_deep_space else ("0901" if np.mean(bg_col[:3]) < 45 else "0900")
+            bg_name = "Outer Space / Deep Space (Celestial)" if is_deep_space else "Ambient Background"
+            bg_emb = RegionEmbeddingGenerator.compute(image, (0, 0, w_orig, h_orig))
+            bg_region = RegionDescriptor(
+                region_id="001",
+                class_id=bg_cls,
+                class_name=bg_name,
+                category="Background",
+                bbox=(0, 0, w_orig, h_orig),
+                dominant_color=bg_col,
+                label_id=1,
+                area=total_pixels,
+                coverage_pct=100.0,
+                kind="BG",
+                conf=1.00,
+                prominence="BACKGROUND",
+                role="BACKGROUND",
+                embedding=bg_emb,
+            )
+            return [bg_region], label_map, color_lut, texts
+
         regs, l_map, c_lut, fb_texts = self.fallback_extractor.extract(image)
         texts = texts or fb_texts
         self.last_texts = texts

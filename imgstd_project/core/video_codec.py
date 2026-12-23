@@ -287,8 +287,8 @@ class VideoEncoder:
         sample_step_est = int(media_info.get("sample_step", 1) or 1)
         last_kf_f = -1
         last_kf_thumb: Optional[np.ndarray] = None
-        kf_drift_min_frames = max(sample_step_est * 4, int(round(fps * 10.0)))
-        kf_max_interval_frames = max(kf_drift_min_frames, int(round(fps * 25.0)))
+        kf_drift_min_frames = max(sample_step_est * 4, int(round(fps * 25.0)))
+        kf_max_interval_frames = max(kf_drift_min_frames, int(round(fps * 45.0)))
 
         def _push_peak_candidate(
             candidates: List[Tuple[float, int, np.ndarray]],
@@ -486,7 +486,7 @@ class VideoEncoder:
                             if curr_kf_thumb.ndim == 3:
                                 curr_kf_thumb = cv2.cvtColor(curr_kf_thumb, cv2.COLOR_RGB2GRAY)
                             kf_diff = float(np.mean(np.abs(curr_kf_thumb.astype(np.int16) - last_kf_thumb.astype(np.int16))))
-                            if (kf_diff >= 18.0) or (gap_kf >= kf_max_interval_frames and kf_diff >= 5.0):
+                            if (kf_diff >= 22.0) or (gap_kf >= kf_max_interval_frames and kf_diff >= 8.0):
                                 is_refresh_kf = True
 
                     if f_idx == 0 or is_scene_cut or is_refresh_kf:
