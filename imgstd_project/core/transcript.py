@@ -283,8 +283,16 @@ def transcribe_audio_faster_whisper(
     compute_type = "float16" if device == "cuda" else "int8"
     model = _WHISPER_MODEL_CACHE.get((model_size, device, compute_type)) or _WHISPER_MODEL_CACHE[(model_size, "cpu", "int8")]
 
+    from .audio_panns import extract_audio_pcm_ffmpeg
+
+    # Decode 16kHz mono float32 PCM via ffmpeg so faster-whisper never calls PyAV (av.open)
+    audio_input: Any = video_path
+    pcm_16k = extract_audio_pcm_ffmpeg(video_path, sample_rate=16000)
+    if pcm_16k is not None and len(pcm_16k) > 0:
+        audio_input = pcm_16k
+
     raw_segments, info = model.transcribe(
-        video_path,
+        audio_input,
         beam_size=1,
         vad_filter=True,
         language=language,
