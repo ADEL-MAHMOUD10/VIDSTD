@@ -36,7 +36,7 @@ neural = [
     "huggingface_hub>=0.25.0",
 ]
 stt = [
-    "faster-whisper>=1.0.0",
+    "faster-whisper>=1.2.0",
 ]
 full = [
     "imgstd[vision,neural,stt]",

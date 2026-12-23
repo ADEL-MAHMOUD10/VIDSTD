@@ -205,7 +205,30 @@ def ensure_stt_model_ready(
         from faster_whisper import WhisperModel
     except ImportError as exc:
         if auto_install_deps:
-            _auto_install_python_deps(["faster-whisper>=1.0.0"], quiet=quiet)
+            import importlib.metadata as md
+            import shutil
+            import subprocess
+            import sys
+
+            had_gpu_ort = False
+            for dist_name in ("onnxruntime-directml", "onnxruntime-gpu", "onnxruntime-rocm"):
+                try:
+                    md.distribution(dist_name)
+                    had_gpu_ort = True
+                    break
+                except md.PackageNotFoundError:
+                    pass
+
+            _auto_install_python_deps(["faster-whisper>=1.2.0"], quiet=quiet)
+
+            # Avoid letting faster-whisper's `onnxruntime` dependency shadow an existing GPU ORT package
+            if had_gpu_ort and "onnxruntime" not in sys.modules:
+                uv_exe = shutil.which("uv")
+                if uv_exe:
+                    subprocess.run([uv_exe, "pip", "uninstall", "--python", sys.executable, "onnxruntime"], check=False, capture_output=True)
+                else:
+                    subprocess.run([sys.executable, "-m", "pip", "uninstall", "-y", "onnxruntime"], check=False, capture_output=True)
+
             from faster_whisper import WhisperModel
         else:
             raise RuntimeError(
