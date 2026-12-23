@@ -1029,6 +1029,7 @@ class TestSecurityReviewHardening:
         assert "--reinstall-package" in calls[0]
 
     def test_gpu_ort_providers_and_install_switch(self, monkeypatch):
+        import importlib.metadata as md
         import shutil
         import subprocess
         import sys
@@ -1039,7 +1040,13 @@ class TestSecurityReviewHardening:
         monkeypatch.setattr(ort, "get_available_providers", lambda: ["DmlExecutionProvider", "CPUExecutionProvider"])
         assert cfg_mod.get_ort_providers() == ["DmlExecutionProvider", "CPUExecutionProvider"]
 
-        monkeypatch.setattr(ort, "get_available_providers", lambda: ["CPUExecutionProvider"])
+        # Simulate onnxruntime not yet imported in-process (the safe Windows path)
+        monkeypatch.delitem(sys.modules, "onnxruntime", raising=False)
+
+        def fake_dist(name):
+            raise md.PackageNotFoundError(name)
+
+        monkeypatch.setattr(md, "distribution", fake_dist)
         monkeypatch.setattr(shutil, "which", lambda name: "uv" if name == "uv" else None)
 
         cmds = []

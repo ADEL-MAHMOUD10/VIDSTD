@@ -500,24 +500,50 @@ def install_gpu_ort_runtime(quiet: bool = False, vendor: Optional[str] = None) -
     """
     Replaces CPU-only `onnxruntime` with `onnxruntime-gpu` (NVIDIA) or `onnxruntime-directml`
     (Windows AMD Radeon, or Windows NVIDIA fallback when CUDA/cuDNN DLLs are missing).
+    Uses `importlib.metadata` (no DLL import) so Windows never locks `.dll` files before uninstall.
     """
     import importlib
+    import importlib.metadata as md
     import shutil
     import subprocess
     import sys
 
     target_vendor = vendor or detect_gpu_vendor() or "nvidia"
-    try:
-        import onnxruntime as ort
-        avail = set(ort.get_available_providers())
-        if target_vendor == "nvidia" and "CUDAExecutionProvider" in avail:
-            if _cuda_provider_loads_cleanly():
+
+    def _has_dist(dist_name: str) -> bool:
+        try:
+            md.distribution(dist_name)
+            return True
+        except md.PackageNotFoundError:
+            return False
+
+    if "onnxruntime" in sys.modules:
+        try:
+            ort = sys.modules["onnxruntime"]
+            avail = set(ort.get_available_providers())
+            if target_vendor == "nvidia" and "CUDAExecutionProvider" in avail:
                 return {"status": "already_enabled", "provider": "CUDAExecutionProvider"}
-        if "DmlExecutionProvider" in avail or "ROCMExecutionProvider" in avail:
-            prov = "ROCMExecutionProvider" if "ROCMExecutionProvider" in avail else "DmlExecutionProvider"
-            return {"status": "already_enabled", "provider": prov}
-    except Exception:
-        pass
+            if "DmlExecutionProvider" in avail or "ROCMExecutionProvider" in avail:
+                prov = "ROCMExecutionProvider" if "ROCMExecutionProvider" in avail else "DmlExecutionProvider"
+                return {"status": "already_enabled", "provider": prov}
+        except Exception:
+            pass
+        if sys.platform == "win32":
+            pkg_hint = "onnxruntime-directml" if target_vendor == "amd" else "onnxruntime-gpu"
+            return {
+                "status": "deferred_dll_locked",
+                "error": (
+                    f"onnxruntime DLL is already loaded in this Python process. "
+                    f"Switch cleanly in a fresh shell: uv pip uninstall onnxruntime && uv pip install {pkg_hint}"
+                ),
+            }
+    else:
+        if target_vendor == "nvidia" and _has_dist("onnxruntime-gpu"):
+            return {"status": "already_enabled", "provider": "CUDAExecutionProvider"}
+        if _has_dist("onnxruntime-directml"):
+            return {"status": "already_enabled", "provider": "DmlExecutionProvider"}
+        if _has_dist("onnxruntime-rocm"):
+            return {"status": "already_enabled", "provider": "ROCMExecutionProvider"}
 
     if target_vendor == "amd":
         if sys.platform != "win32":
@@ -534,10 +560,10 @@ def install_gpu_ort_runtime(quiet: bool = False, vendor: Optional[str] = None) -
     uv_exe = shutil.which("uv")
     if uv_exe:
         uninst_cmd = [uv_exe, "pip", "uninstall", "--python", sys.executable, "onnxruntime", "onnxruntime-gpu", "onnxruntime-directml"]
-        inst_cmd = [uv_exe, "pip", "install", "--python", sys.executable, "--upgrade", pkg]
+        inst_cmd = [uv_exe, "pip", "install", "--python", sys.executable, pkg]
     else:
         uninst_cmd = [sys.executable, "-m", "pip", "uninstall", "-y", "onnxruntime", "onnxruntime-gpu", "onnxruntime-directml"]
-        inst_cmd = [sys.executable, "-m", "pip", "install", "--upgrade", pkg]
+        inst_cmd = [sys.executable, "-m", "pip", "install", pkg]
 
     if not quiet:
         print(f"[*] {label} detected — switching ONNX Runtime to `{pkg}`...")
@@ -568,10 +594,10 @@ def install_gpu_ort_runtime(quiet: bool = False, vendor: Optional[str] = None) -
             dml_pkg = "onnxruntime-directml>=1.18.0"
             if uv_exe:
                 subprocess.run([uv_exe, "pip", "uninstall", "--python", sys.executable, "onnxruntime-gpu"], check=False, capture_output=quiet)
-                dml_res = subprocess.run([uv_exe, "pip", "install", "--python", sys.executable, "--upgrade", dml_pkg], check=False, capture_output=quiet)
+                dml_res = subprocess.run([uv_exe, "pip", "install", "--python", sys.executable, dml_pkg], check=False, capture_output=quiet)
             else:
                 subprocess.run([sys.executable, "-m", "pip", "uninstall", "-y", "onnxruntime-gpu"], check=False, capture_output=quiet)
-                dml_res = subprocess.run([sys.executable, "-m", "pip", "install", "--upgrade", dml_pkg], check=False, capture_output=quiet)
+                dml_res = subprocess.run([sys.executable, "-m", "pip", "install", dml_pkg], check=False, capture_output=quiet)
             if dml_res.returncode == 0:
                 importlib.invalidate_caches()
                 return {"status": "installed", "package": dml_pkg, "vendor": target_vendor, "fallback": "directml"}
