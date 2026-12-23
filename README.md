@@ -123,7 +123,7 @@ pip install -e ".[dev]"
 Model weights are excluded from Git (`weights/` is gitignored) and stored cleanly inside `./weights` (or `~/.imgstd/weights` when installed outside a repo). Running `vidstd setup` fetches the Pure-ONNX weights bundle from GitHub Releases and verifies every `.onnx` / `.npz` checksum via **SHA-256** (`imgstd_project/spec/onnx_manifest.json`):
 
 ```bash
-# Optional: also select & download a specific MobileCLIP2 variant, SmolVLM2 ([full]), or fast STT (faster-whisper tiny):
+# Optional: also select & download a specific MobileCLIP2 variant (Pure-ONNX), SmolVLM2 (Pure-ONNX ~347 MB), or fast STT (faster-whisper tiny):
 vidstd setup --model mobileclip2-s2 --smolvlm2
 vidstd setup --stt
 ```
@@ -154,7 +154,7 @@ vidstd models
 # Switch active model (automatically downloads & builds prompt cache for that model):
 vidstd config set --scene-model mobileclip2-s2
 
-# Enable & automatically download SmolVLM2-500M-Video-Instruct (~1 GB):
+# Enable & automatically download SmolVLM2-500M-Video-Instruct (Pure-ONNX ~347 MB, zero PyTorch):
 vidstd config set --smolvlm2 on
 
 # Save setting without downloading immediately:
@@ -175,8 +175,12 @@ vidstd config reset
 # Build lightweight AI semantic reference (<1 MB, fast on CPU) from an existing video:
 # (Automatically extracts embedded or sidecar .srt/.vtt subtitles at zero AI cost)
 vidstd vid-ref "video.mp4" -o "video_ref.vidstd"
-# Optional ultra-fast Speech-to-Text via faster-whisper (tiny int8, beam=1, VAD; skipped if no speech):
+# Optional generative scene/video captioning via Pure-ONNX SmolVLM2 (~347 MB, zero PyTorch; auto-downloads):
+vidstd vid-ref "video.mp4" --smolvlm2 -o "video_ref.vidstd"
+# Optional ultra-fast Speech-to-Text via faster-whisper (tiny int8, beam=1, PANNs-guided; skipped if no speech):
 vidstd vid-ref "video.mp4" --stt -o "video_ref.vidstd"
+# Combine both generative captions and speech transcript:
+vidstd vid-ref "video.mp4" --smolvlm2 --stt -o "video_ref.vidstd"
 # Or skip audio event tagging (PANNs MobileNetV2 + ffmpeg):
 vidstd vid-ref "video.mp4" --no-audio -o "video_ref.vidstd"
 
