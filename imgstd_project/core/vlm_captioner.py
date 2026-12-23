@@ -16,12 +16,169 @@ logger = logging.getLogger("imgstd.vlm")
 # Pinned Hugging Face commit SHA for SmolVLM2 (never runs untrusted remote code)
 PINNED_SMOLVLM2_REVISION = "4cde9d208e19519c36917aa170fffc7e381aa0ad"
 
-# Heavy neural dependencies (torch, transformers) are imported lazily ONLY when SmolVLM2 is enabled.
+# Heavy legacy neural dependencies (torch, transformers) are imported lazily ONLY as fallback
+# when the Pure-ONNX SmolVLM2 engine is unavailable.
 torch = None
 AutoProcessor = None
 AutoModelForImageTextToText = None
 HAS_TORCH = False
 HAS_TRANSFORMERS = False
+
+
+class _SmolVLM2OnnxEngine:
+    """
+    Zero-PyTorch Pure-ONNX runtime for `SmolVLM2-500M-Video-Instruct` using the official
+    HuggingFace quantized ONNX graphs (`vision_encoder_q4`, `embed_tokens_int8`,
+    `decoder_model_merged_q4`) + `tokenizers`.
+    """
+
+    IMAGE_SIZE = 512
+    TOKENS_PER_IMAGE = 64
+    IMAGE_TOKEN_ID = 49190
+    EOS_TOKEN_ID = 49279
+
+    def __init__(self, model_dir: str):
+        import onnxruntime as ort
+        from tokenizers import Tokenizer
+        from .config import create_ort_session
+
+        tok_path = os.path.join(model_dir, "tokenizer.json")
+        vis_path = os.path.join(model_dir, "onnx", "vision_encoder_q4.onnx")
+        emb_path = os.path.join(model_dir, "onnx", "embed_tokens_int8.onnx")
+        dec_path = os.path.join(model_dir, "onnx", "decoder_model_merged_q4.onnx")
+
+        for p in (tok_path, vis_path, emb_path, dec_path):
+            if not os.path.isfile(p):
+                raise FileNotFoundError(f"Missing SmolVLM2 Pure-ONNX asset: {p}")
+
+        self.tokenizer = Tokenizer.from_file(tok_path)
+
+        def _open_sess(path: str):
+            try:
+                return create_ort_session(path)
+            except Exception:
+                return ort.InferenceSession(path, providers=["CPUExecutionProvider"])
+
+        self.vis_sess = _open_sess(vis_path)
+        self.emb_sess = _open_sess(emb_path)
+        self.dec_sess = _open_sess(dec_path)
+
+        # Infer KV-cache geometry dynamically from decoder graph inputs
+        kv_keys = [inp for inp in self.dec_sess.get_inputs() if inp.name.startswith("past_key_values.") and inp.name.endswith(".key")]
+        self.num_layers = len(kv_keys) or 32
+        self.num_kv_heads = 5
+        self.head_dim = 64
+        if kv_keys and len(kv_keys[0].shape) == 4:
+            if isinstance(kv_keys[0].shape[1], int):
+                self.num_kv_heads = int(kv_keys[0].shape[1])
+            if isinstance(kv_keys[0].shape[3], int):
+                self.head_dim = int(kv_keys[0].shape[3])
+
+    @classmethod
+    def _preprocess_pil_list(cls, pil_items: List[Any]) -> Tuple[np.ndarray, np.ndarray]:
+        from PIL import Image as PILImage
+
+        sz = cls.IMAGE_SIZE
+        n = len(pil_items)
+        pixel_values = np.zeros((1, n, 3, sz, sz), dtype=np.float32)
+        pixel_mask = np.zeros((1, n, sz, sz), dtype=bool)
+        for idx, pil_img in enumerate(pil_items):
+            rgb = pil_img.convert("RGB")
+            w, h = rgb.size
+            scale = float(sz) / float(max(w, h, 1))
+            nw = max(1, min(sz, int(round(w * scale))))
+            nh = max(1, min(sz, int(round(h * scale))))
+            resized = rgb.resize((nw, nh), PILImage.Resampling.BILINEAR)
+            arr = (np.asarray(resized, dtype=np.float32) / 255.0 - 0.5) / 0.5
+            pixel_values[0, idx, :, :nh, :nw] = arr.transpose(2, 0, 1)
+            pixel_mask[0, idx, :nh, :nw] = True
+        return pixel_values, pixel_mask
+
+    @classmethod
+    def _build_prompt(cls, prompt_text: str, num_images: int, is_video: bool = False) -> str:
+        img_block = "<fake_token_around_image><global-img>" + ("<image>" * cls.TOKENS_PER_IMAGE) + "<fake_token_around_image>"
+        if is_video and num_images > 1:
+            media_str = "".join(f"Frame {i + 1}:{img_block}" for i in range(num_images))
+        else:
+            media_str = img_block * num_images
+        return f"<|im_start|>User:{media_str}{prompt_text}<end_of_utterance>\nAssistant:"
+
+    @staticmethod
+    def _trim_incomplete_tail(text: str, hit_limit: bool) -> str:
+        cleaned = text.strip()
+        if not hit_limit or not cleaned or cleaned[-1] in ".!?":
+            return cleaned
+        last_end = max(cleaned.rfind("."), cleaned.rfind("!"), cleaned.rfind("?"))
+        if last_end >= 20:
+            return cleaned[: last_end + 1].strip()
+        return cleaned
+
+    def generate(
+        self,
+        prompt_text: str,
+        pil_items: List[Any],
+        is_video: bool = False,
+        max_new_tokens: int = 56,
+    ) -> Optional[str]:
+        if not pil_items:
+            return None
+
+        pixel_values, pixel_mask = self._preprocess_pil_list(pil_items)
+        prompt = self._build_prompt(prompt_text, len(pil_items), is_video=is_video)
+        enc = self.tokenizer.encode(prompt)
+        input_ids = np.array([enc.ids], dtype=np.int64)
+
+        img_feats = self.vis_sess.run(
+            None,
+            {"pixel_values": pixel_values, "pixel_attention_mask": pixel_mask},
+        )[0]
+        inputs_embeds = self.emb_sess.run(None, {"input_ids": input_ids})[0]
+        flat_img = img_feats.reshape(-1, img_feats.shape[-1])
+        img_positions = input_ids == self.IMAGE_TOKEN_ID
+        if int(np.sum(img_positions)) != flat_img.shape[0]:
+            raise RuntimeError(
+                f"SmolVLM2 image token mismatch: prompt has {int(np.sum(img_positions))}, encoder produced {flat_img.shape[0]}"
+            )
+        inputs_embeds[img_positions] = flat_img
+
+        past_kv: Dict[str, np.ndarray] = {}
+        for i in range(self.num_layers):
+            past_kv[f"past_key_values.{i}.key"] = np.zeros((1, self.num_kv_heads, 0, self.head_dim), dtype=np.float32)
+            past_kv[f"past_key_values.{i}.value"] = np.zeros((1, self.num_kv_heads, 0, self.head_dim), dtype=np.float32)
+
+        seq_len = input_ids.shape[1]
+        attn_mask = np.ones((1, seq_len), dtype=np.int64)
+        pos_ids = np.arange(seq_len, dtype=np.int64)[None, :]
+
+        generated: List[int] = []
+        hit_limit = True
+        for _ in range(max(1, int(max_new_tokens))):
+            feed: Dict[str, Any] = {
+                "inputs_embeds": inputs_embeds,
+                "attention_mask": attn_mask,
+                "position_ids": pos_ids,
+                **past_kv,
+            }
+            outs = self.dec_sess.run(None, feed)
+            next_id = int(np.argmax(outs[0][0, -1, :]))
+            if next_id == self.EOS_TOKEN_ID:
+                hit_limit = False
+                break
+            generated.append(next_id)
+            for i in range(self.num_layers):
+                past_kv[f"past_key_values.{i}.key"] = outs[1 + 2 * i]
+                past_kv[f"past_key_values.{i}.value"] = outs[2 + 2 * i]
+            next_ids = np.array([[next_id]], dtype=np.int64)
+            inputs_embeds = self.emb_sess.run(None, {"input_ids": next_ids})[0]
+            attn_mask = np.concatenate([attn_mask, np.ones((1, 1), dtype=np.int64)], axis=1)
+            pos_ids = np.array([[attn_mask.shape[1] - 1]], dtype=np.int64)
+
+        desc = self.tokenizer.decode(generated, skip_special_tokens=True)
+        if "Assistant:" in desc:
+            desc = desc.split("Assistant:", 1)[-1]
+        elif "assistant\n" in desc:
+            desc = desc.split("assistant\n", 1)[-1]
+        return self._trim_incomplete_tail(desc, hit_limit)
 
 
 class SmolVLM2Captioner:
@@ -48,6 +205,7 @@ class SmolVLM2Captioner:
         self.scene_model = scene_model
         self._model = None
         self._processor = None
+        self._onnx_engine: Optional[_SmolVLM2OnnxEngine] = None
         self._load_attempted = False
 
     def _is_neural_enabled(self) -> bool:
@@ -55,6 +213,47 @@ class SmolVLM2Captioner:
             return bool(self._enable_neural_override)
         from .config import load_settings
         return bool(load_settings().get("enable_smolvlm2", False))
+
+    def _try_load_onnx(self) -> bool:
+        from .config import (
+            _unique_weight_bases,
+            download_smolvlm2_onnx_weights,
+            get_weights_root,
+            is_smolvlm2_onnx_ready,
+            load_smolvlm2_onnx_manifest,
+        )
+
+        manifest = load_smolvlm2_onnx_manifest()
+        if not manifest:
+            return False
+        subdir = str(manifest.get("local_subdir", "SmolVLM2-500M-Video-Instruct"))
+        req_files = list((manifest.get("files") or {}).keys())
+
+        model_dir: Optional[str] = None
+        for base in _unique_weight_bases():
+            cand = os.path.join(base, subdir)
+            if all(os.path.isfile(os.path.join(cand, rel.replace("/", os.sep))) for rel in req_files):
+                model_dir = cand
+                break
+
+        if model_dir is None and os.environ.get("IMGSTD_DISABLE_AUTO_DOWNLOAD", "").lower() not in ("1", "true", "yes"):
+            try:
+                dl = download_smolvlm2_onnx_weights(weights_dir=get_weights_root(), manifest=manifest)
+                model_dir = dl["path"]
+            except Exception as exc:
+                logger.warning("SmolVLM2 Pure-ONNX auto-download failed (%s).", exc)
+                return False
+
+        if model_dir is None or not is_smolvlm2_onnx_ready(os.path.dirname(model_dir)):
+            return False
+
+        try:
+            self._onnx_engine = _SmolVLM2OnnxEngine(model_dir)
+            return True
+        except Exception as exc:
+            logger.warning("SmolVLM2 Pure-ONNX load failed (%s); trying legacy PyTorch fallback.", exc)
+            self._onnx_engine = None
+            return False
 
     def _ensure_loaded(self):
         global torch, AutoProcessor, AutoModelForImageTextToText, HAS_TORCH, HAS_TRANSFORMERS
@@ -64,6 +263,11 @@ class SmolVLM2Captioner:
             return
         self._load_attempted = True
 
+        # 1. Prefer Zero-PyTorch Pure-ONNX engine (~347 MB, ~3s/keyframe on CPU)
+        if self._try_load_onnx():
+            return
+
+        # 2. Legacy PyTorch + transformers fallback
         if not HAS_TORCH:
             try:
                 import torch as _torch
@@ -126,6 +330,13 @@ class SmolVLM2Captioner:
         return PILImage.fromarray(rgb)
 
     def _run_vlm_chat(self, prompt_text: str, pil_items: List[Any], is_video: bool = False, max_new_tokens: int = 56) -> Optional[str]:
+        if self._onnx_engine is not None:
+            return self._onnx_engine.generate(
+                prompt_text,
+                pil_items,
+                is_video=is_video,
+                max_new_tokens=max_new_tokens,
+            )
         media_key = "video" if is_video else "image"
         messages = [{"role": "user", "content": [{"type": media_key}, {"type": "text", "text": prompt_text}]}]
         prompt = self._processor.apply_chat_template(messages, add_generation_prompt=True)
@@ -178,7 +389,7 @@ class SmolVLM2Captioner:
         """
         self._ensure_loaded()
 
-        if self._model is not None and self._processor is not None:
+        if self._onnx_engine is not None or (self._model is not None and self._processor is not None):
             try:
                 pil_img = self._prepare_vlm_pil(image, max_side=512)
                 desc = self._run_vlm_chat(
@@ -213,7 +424,7 @@ class SmolVLM2Captioner:
 
         self._ensure_loaded()
 
-        if self._model is not None and self._processor is not None:
+        if self._onnx_engine is not None or (self._model is not None and self._processor is not None):
             try:
                 num_samples = min(4, len(frames))
                 indices = np.linspace(0, len(frames) - 1, num_samples).astype(int)

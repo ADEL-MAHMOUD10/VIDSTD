@@ -1572,6 +1572,189 @@ class TestSecurityReviewHardening:
         analyzer_on._ensure_loaded()
         assert called_opt == ["MobileCLIP2-S2"]
 
+    def test_smolvlm2_pure_onnx_manifest_download_and_engine(self, monkeypatch, tmp_path):
+        import hashlib
+        import io
+        import urllib.request
+        import numpy as np
+        from PIL import Image
+        from imgstd_project.core import config as cfg_mod
+        from imgstd_project.core import vlm_captioner as vlm_mod
+
+        # 1. Verify pinned repo manifest integrity
+        manifest = cfg_mod.load_smolvlm2_onnx_manifest()
+        assert manifest is not None
+        assert len(manifest["revision"]) == 40
+        assert set(manifest["files"].keys()) == {
+            "tokenizer.json",
+            "onnx/vision_encoder_q4.onnx",
+            "onnx/embed_tokens_int8.onnx",
+            "onnx/decoder_model_merged_q4.onnx",
+        }
+        for fmeta in manifest["files"].values():
+            assert len(fmeta["sha256"]) == 64
+            assert int(fmeta["size_bytes"]) > 0
+
+        # 2. Verify download_smolvlm2_onnx_weights checks SHA-256 & rejects tampered payloads
+        payloads = {
+            "tokenizer.json": b'{"tok":1}',
+            "onnx/vision_encoder_q4.onnx": b"vis-bytes",
+            "onnx/embed_tokens_int8.onnx": b"emb-bytes",
+            "onnx/decoder_model_merged_q4.onnx": b"dec-bytes",
+        }
+        fake_manifest = {
+            "repo_id": "HuggingFaceTB/SmolVLM2-500M-Video-Instruct",
+            "revision": manifest["revision"],
+            "local_subdir": "SmolVLM2-500M-Video-Instruct",
+            "files": {
+                k: {"sha256": hashlib.sha256(v).hexdigest(), "size_bytes": len(v)}
+                for k, v in payloads.items()
+            },
+        }
+
+        class _FakeResp(io.BytesIO):
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+
+        def fake_urlopen(req, timeout=300):
+            url = req.full_url
+            for k, v in payloads.items():
+                if url.endswith("/" + k):
+                    return _FakeResp(v)
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+        dl = cfg_mod.download_smolvlm2_onnx_weights(
+            weights_dir=str(tmp_path / "w_ok"), manifest=fake_manifest, quiet=True
+        )
+        assert dl["verified"] is True
+        assert len(dl["files"]) == 4
+
+        # Tampered byte stream must raise SHA-256 error
+        monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=300: _FakeResp(b"corrupted"))
+        with pytest.raises(RuntimeError, match="SHA-256"):
+            cfg_mod.download_smolvlm2_onnx_weights(
+                weights_dir=str(tmp_path / "w_bad"), manifest=fake_manifest, quiet=True
+            )
+
+        # 3. Verify _SmolVLM2OnnxEngine preprocessing, image feature scattering & KV-cache EOS loop
+        engine = object.__new__(vlm_mod._SmolVLM2OnnxEngine)
+        engine.num_layers = 2
+        engine.num_kv_heads = 2
+        engine.head_dim = 4
+
+        class _FakeEnc:
+            def __init__(self, ids):
+                self.ids = ids
+
+        class _FakeTok:
+            def encode(self, text):
+                n_img = text.count("<image>")
+                return _FakeEnc([1, 2] + [49190] * n_img + [3])
+
+            def decode(self, ids, skip_special_tokens=True):
+                return "A bright blue sky over calm water."
+
+        class _FakeVis:
+            def run(self, _, feed):
+                n_im = feed["pixel_values"].shape[1]
+                assert feed["pixel_values"].shape == (1, n_im, 3, 512, 512)
+                assert feed["pixel_attention_mask"].shape == (1, n_im, 512, 512)
+                return [np.ones((n_im, 64, 8), dtype=np.float32)]
+
+        class _FakeEmb:
+            def run(self, _, feed):
+                s = feed["input_ids"].shape[1]
+                return [np.zeros((1, s, 8), dtype=np.float32)]
+
+        steps = {"n": 0}
+
+        class _FakeDec:
+            def run(self, _, feed):
+                steps["n"] += 1
+                s = feed["inputs_embeds"].shape[1]
+                logits = np.full((1, s, 49280), -10.0, dtype=np.float32)
+                next_tok = 49279 if steps["n"] >= 3 else (100 + steps["n"])
+                logits[0, -1, next_tok] = 10.0
+                total_s = feed["attention_mask"].shape[1]
+                kv = [np.zeros((1, 2, total_s, 4), dtype=np.float32) for _ in range(4)]
+                return [logits, *kv]
+
+        engine.tokenizer = _FakeTok()
+        engine.vis_sess = _FakeVis()
+        engine.emb_sess = _FakeEmb()
+        engine.dec_sess = _FakeDec()
+
+        pil_a = Image.new("RGB", (640, 360), (20, 80, 200))
+        pil_b = Image.new("RGB", (640, 360), (30, 90, 210))
+        out_single = engine.generate("Describe.", [pil_a], is_video=False, max_new_tokens=16)
+        assert out_single == "A bright blue sky over calm water."
+        steps["n"] = 0
+        out_vid = engine.generate("Describe video.", [pil_a, pil_b], is_video=True, max_new_tokens=16)
+        assert out_vid == "A bright blue sky over calm water."
+
+        # Incomplete tail trimming
+        assert (
+            vlm_mod._SmolVLM2OnnxEngine._trim_incomplete_tail(
+                "A clear bright blue sky over calm water. And then some cut", True
+            )
+            == "A clear bright blue sky over calm water."
+        )
+        assert vlm_mod._SmolVLM2OnnxEngine._trim_incomplete_tail("A clear sky.", True) == "A clear sky."
+
+    def test_tiny_onnx_probe_and_broken_cuda_auto_switch_to_directml(self, monkeypatch):
+        import importlib.metadata as md
+        import subprocess
+        import sys
+        import numpy as np
+        import onnxruntime as ort
+        from imgstd_project.core import config as cfg_mod
+
+        # 1. 69-byte in-memory ONNX probe loads cleanly with zero files on disk
+        probe_bytes = cfg_mod._build_tiny_probe_onnx()
+        assert len(probe_bytes) < 128
+        sess = ort.InferenceSession(probe_bytes, providers=["CPUExecutionProvider"])
+        out = sess.run(None, {"x": np.array([2.25], dtype=np.float32)})
+        assert float(out[0][0]) == 2.25
+
+        # 2. Already-installed broken onnxruntime-gpu on Windows auto-switches to onnxruntime-directml
+        monkeypatch.setattr(sys, "platform", "win32")
+        monkeypatch.delitem(sys.modules, "onnxruntime", raising=False)
+        monkeypatch.setattr(md, "distribution", lambda name: object() if name == "onnxruntime-gpu" else (_ for _ in ()).throw(md.PackageNotFoundError(name)))
+
+        cmds = []
+
+        def fake_run(cmd, **kwargs):
+            cmds.append(list(cmd))
+            if any("_cuda_provider_loads_cleanly" in str(x) for x in cmd):
+                return subprocess.CompletedProcess(cmd, returncode=1)
+            return subprocess.CompletedProcess(cmd, returncode=0)
+
+        monkeypatch.setattr(subprocess, "run", fake_run)
+        res = cfg_mod.install_gpu_ort_runtime(quiet=True, vendor="nvidia")
+        assert res["status"] == "installed"
+        assert res["fallback"] == "directml"
+        assert any("onnxruntime-directml>=1.18.0" in " ".join(c) for c in cmds)
+
+        # 3. Runtime GPU->CPU fallback latches _ORT_GPU_DISABLED to prevent repeated C++ error spam
+        monkeypatch.setattr(cfg_mod, "_ORT_GPU_DISABLED", False)
+        monkeypatch.setattr(cfg_mod, "_ORT_FALLBACK_WARNED", False)
+        monkeypatch.setattr(cfg_mod, "get_ort_providers", lambda: ["CPUExecutionProvider"] if cfg_mod._ORT_GPU_DISABLED else ["CUDAExecutionProvider", "CPUExecutionProvider"])
+
+        class _FakeFallbackSess:
+            def __init__(self, *args, **kwargs):
+                pass
+            def get_providers(self):
+                return ["CPUExecutionProvider"]
+
+        monkeypatch.setitem(sys.modules, "onnxruntime", ort)
+        monkeypatch.setattr(ort, "InferenceSession", _FakeFallbackSess)
+        cfg_mod.create_ort_session("dummy.onnx")
+        assert cfg_mod._ORT_GPU_DISABLED is True
+        assert cfg_mod.get_ort_providers() == ["CPUExecutionProvider"]
+
     def test_stt_panns_guided_speech_windows_prevent_gap_collapse(self, monkeypatch, tmp_path):
         import sys
         import types

@@ -117,15 +117,15 @@ SMOLVLM2_INFO: Dict[str, Any] = {
     "model_id": "HuggingFaceTB/SmolVLM2-500M-Video-Instruct",
     "revision": "4cde9d208e19519c36917aa170fffc7e381aa0ad",
     "kind": "generative_vlm",
-    "tier": "GENERATIVE VLM / HEAVY",
-    "tier_label": "نموذج رؤية ولغة توليدي ثقيل (اختياري)",
-    "backbone": "SmolVLM2-500M-Video-Instruct",
-    "weights_size": "~1.0 GB",
-    "ram_estimate": "~2.2 - 3.0 GB",
-    "cpu_speed": "~10 - 35 sec / keyframe (CPU) | ~0.5 sec (GPU)",
-    "gpu_recommended": True,
-    "tip": "يولّد وصفاً نصياً حراً ومفصلاً للمشاهد والأحداث الزمنية، لكنه بطيء جداً على CPU. فعّله للصور المهمة أو مع GPU فقط.",
-    "tip_en": "Generates rich open-ended scene & temporal clip descriptions. Very slow on CPU; recommended for GPU or single key images.",
+    "tier": "GENERATIVE VLM / ONNX",
+    "tier_label": "نموذج رؤية ولغة توليدي Pure-ONNX (اختياري)",
+    "backbone": "SmolVLM2-500M-Video-Instruct (q4/int8 ONNX)",
+    "weights_size": "~347 MB (Pure-ONNX)",
+    "ram_estimate": "~1.0 - 1.5 GB",
+    "cpu_speed": "~3 sec / keyframe (CPU) | ~0.5 sec (GPU)",
+    "gpu_recommended": False,
+    "tip": "يولّد وصفاً نصياً حراً للمشاهد والأحداث الزمنية بـ Pure-ONNX بدون PyTorch (~347 MB، ~3 ثوانٍ/إطار على CPU).",
+    "tip_en": "Generates rich open-ended scene & temporal clip descriptions in Pure-ONNX (~347 MB, ~3s/keyframe on CPU, zero PyTorch).",
 }
 
 
@@ -207,9 +207,28 @@ def _unique_weight_bases() -> List[str]:
     return out
 
 
+def is_smolvlm2_onnx_ready(weights_dir: Optional[str] = None) -> bool:
+    """Returns True if all SHA-256-tracked SmolVLM2 Pure-ONNX files exist locally."""
+    manifest = load_smolvlm2_onnx_manifest()
+    if not manifest:
+        return False
+    subdir = str(manifest.get("local_subdir", "SmolVLM2-500M-Video-Instruct"))
+    req_files = list((manifest.get("files") or {}).keys())
+    if not req_files:
+        return False
+    bases = [os.path.abspath(weights_dir)] if weights_dir else _unique_weight_bases()
+    for base in bases:
+        root = os.path.join(base, subdir)
+        if all(os.path.isfile(os.path.join(root, rel.replace("/", os.sep))) for rel in req_files):
+            return True
+    return False
+
+
 def is_model_downloaded_locally(model_id: str) -> bool:
     """Checks if model weights are already present in local weights/ folder or HF/OpenCLIP cache."""
     if model_id == "smolvlm2":
+        if is_smolvlm2_onnx_ready():
+            return True
         for base in _unique_weight_bases():
             if os.path.exists(os.path.join(base, "SmolVLM2-500M-Video-Instruct", "model.safetensors")):
                 return True
@@ -290,6 +309,43 @@ def download_model_weights(model_id: str, quiet: bool = False, auto_install_deps
     if model_id == "smolvlm2":
         if is_model_downloaded_locally("smolvlm2"):
             return {"model_id": "smolvlm2", "status": "already_ready", "downloaded": False, "elapsed_ms": 0.0}
+
+        # 1. Prefer Pure-ONNX (q4/int8, ~347 MB, SHA-256 verified, zero PyTorch / transformers)
+        smol_manifest = load_smolvlm2_onnx_manifest()
+        if smol_manifest:
+            try:
+                try:
+                    import tokenizers  # noqa: F401
+                except ImportError:
+                    if auto_install_deps:
+                        _auto_install_python_deps(["tokenizers>=0.19.0"], quiet=quiet)
+                    else:
+                        raise RuntimeError(
+                            "Pure-ONNX SmolVLM2 requires the lightweight 'tokenizers' package (~4 MB). "
+                            "Install with: pip install tokenizers"
+                        )
+                onnx_res = download_smolvlm2_onnx_weights(
+                    weights_dir=get_weights_root(),
+                    manifest=smol_manifest,
+                    quiet=quiet,
+                )
+                elapsed = round((time.perf_counter() - t0) * 1000.0, 1)
+                if not quiet:
+                    print(f"[+] SmolVLM2 Pure-ONNX weights ready ({elapsed} ms).")
+                return {
+                    "model_id": "smolvlm2",
+                    "status": "downloaded_onnx",
+                    "downloaded": True,
+                    "format": "onnx",
+                    "path": onnx_res["path"],
+                    "files": onnx_res.get("files", []),
+                    "elapsed_ms": elapsed,
+                }
+            except Exception as exc:
+                if not quiet:
+                    print(f"[!] SmolVLM2 Pure-ONNX download skipped ({exc}); falling back to legacy HuggingFace PyTorch.")
+
+        # 2. Legacy PyTorch + transformers fallback
         try:
             from huggingface_hub import snapshot_download
         except ImportError as exc:
@@ -298,8 +354,8 @@ def download_model_weights(model_id: str, quiet: bool = False, auto_install_deps
                 from huggingface_hub import snapshot_download
             else:
                 raise RuntimeError(
-                    "SmolVLM2 requires 'huggingface_hub', 'transformers', and 'accelerate'. "
-                    "Install with: pip install -e \".[neural]\" (or pip install transformers huggingface_hub accelerate)."
+                    "SmolVLM2 legacy fallback requires 'huggingface_hub', 'transformers', and 'accelerate'. "
+                    "Install with: pip install -e \".[neural]\" (or install 'tokenizers' for Pure-ONNX)."
                 ) from exc
 
         target_dir = os.path.join(get_weights_root(), "SmolVLM2-500M-Video-Instruct")
@@ -440,13 +496,16 @@ def _default_onnx_release_url() -> str:
 ONNX_RELEASE_BUNDLE_URL = os.environ.get("IMGSTD_ONNX_RELEASE_URL") or _default_onnx_release_url()
 
 
+_ORT_GPU_DISABLED = False
+
+
 def get_ort_providers() -> List[str]:
     """
     Returns preferred ONNXRuntime execution providers (`CUDAExecutionProvider` on NVIDIA CUDA hosts,
     `ROCMExecutionProvider` on Linux AMD ROCm hosts, `DmlExecutionProvider` on Windows DirectML hosts
     such as AMD Radeon / Intel Arc, falling back to `CPUExecutionProvider`).
     """
-    if os.environ.get("IMGSTD_ORT_CPU_ONLY", "").strip().lower() in ("1", "true", "yes"):
+    if _ORT_GPU_DISABLED or os.environ.get("IMGSTD_ORT_CPU_ONLY", "").strip().lower() in ("1", "true", "yes"):
         return ["CPUExecutionProvider"]
     try:
         import onnxruntime as ort
@@ -496,10 +555,49 @@ def detect_gpu_vendor() -> Optional[str]:
     return None
 
 
+def _build_tiny_probe_onnx() -> bytes:
+    """
+    Constructs a minimal 69-byte valid ONNX (IRv7 / opset 11) Identity graph in memory
+    so `_cuda_provider_loads_cleanly()` can probe CUDA/cuDNN DLLs even on a fresh PC
+    before any model weights exist in `weights/`.
+    """
+    def _varint(n: int) -> bytes:
+        out = bytearray()
+        while True:
+            b = n & 0x7F
+            n >>= 7
+            if n:
+                out.append(b | 0x80)
+            else:
+                out.append(b)
+                break
+        return bytes(out)
+
+    def _fv(fnum: int, val: int) -> bytes:
+        return _varint((fnum << 3) | 0) + _varint(val)
+
+    def _fb(fnum: int, data: bytes) -> bytes:
+        return _varint((fnum << 3) | 2) + _varint(len(data)) + data
+
+    shape = _fb(1, _fv(1, 1))
+    type_proto = _fb(1, _fv(1, 1) + _fb(2, shape))
+    vi_x = _fb(1, b"x") + _fb(2, type_proto)
+    vi_y = _fb(1, b"y") + _fb(2, type_proto)
+    node = _fb(1, b"x") + _fb(2, b"y") + _fb(4, b"Identity")
+    graph = _fb(1, node) + _fb(2, b"probe") + _fb(11, vi_x) + _fb(12, vi_y)
+    opset = _fb(1, b"") + _fv(2, 11)
+    return _fv(1, 7) + _fb(7, graph) + _fb(8, opset)
+
+
 def _cuda_provider_loads_cleanly() -> bool:
     """Checks if ONNXRuntime CUDAExecutionProvider actually loads without missing CUDA/cuDNN DLLs."""
     try:
         import onnxruntime as ort
+        if hasattr(ort, "set_default_logger_severity"):
+            try:
+                ort.set_default_logger_severity(4)
+            except Exception:
+                pass
         if hasattr(ort, "preload_dlls"):
             try:
                 ort.preload_dlls()
@@ -507,21 +605,13 @@ def _cuda_provider_loads_cleanly() -> bool:
                 pass
         if "CUDAExecutionProvider" not in set(ort.get_available_providers()):
             return False
-        # Verify an ONNX model in weights_root can actually bind CUDAExecutionProvider
-        w_root = get_weights_root()
-        sample_onnx = None
-        for root, _, files in os.walk(w_root):
-            for fn in files:
-                if fn.endswith(".onnx"):
-                    sample_onnx = os.path.join(root, fn)
-                    break
-            if sample_onnx:
-                break
-        if not sample_onnx:
-            return True
         so = ort.SessionOptions()
         so.log_severity_level = 4
-        sess = ort.InferenceSession(sample_onnx, sess_options=so, providers=["CUDAExecutionProvider", "CPUExecutionProvider"])
+        sess = ort.InferenceSession(
+            _build_tiny_probe_onnx(),
+            sess_options=so,
+            providers=["CUDAExecutionProvider", "CPUExecutionProvider"],
+        )
         return "CUDAExecutionProvider" in sess.get_providers()
     except Exception:
         return False
@@ -570,7 +660,34 @@ def install_gpu_ort_runtime(quiet: bool = False, vendor: Optional[str] = None) -
             }
     else:
         if target_vendor == "nvidia" and _has_dist("onnxruntime-gpu"):
-            return {"status": "already_enabled", "provider": "CUDAExecutionProvider"}
+            if sys.platform != "win32":
+                return {"status": "already_enabled", "provider": "CUDAExecutionProvider"}
+            # Probe in a child process (keeps parent DLLs unlocked) so broken CUDA DLLs auto-switch to DirectML
+            probe_res = subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    "from imgstd_project.core.config import _cuda_provider_loads_cleanly; import sys; sys.exit(0 if _cuda_provider_loads_cleanly() else 1)",
+                ],
+                check=False,
+                capture_output=True,
+            )
+            if probe_res.returncode == 0:
+                return {"status": "already_enabled", "provider": "CUDAExecutionProvider"}
+            if not quiet:
+                print("[*] Installed `onnxruntime-gpu` is missing CUDA/cuDNN DLLs — switching to `onnxruntime-directml`...")
+            uv_exe = shutil.which("uv")
+            dml_pkg = "onnxruntime-directml>=1.18.0"
+            if uv_exe:
+                subprocess.run([uv_exe, "pip", "uninstall", "--python", sys.executable, "onnxruntime-gpu", "onnxruntime"], check=False, capture_output=quiet)
+                dml_res = subprocess.run([uv_exe, "pip", "install", "--python", sys.executable, dml_pkg], check=False, capture_output=quiet)
+            else:
+                subprocess.run([sys.executable, "-m", "pip", "uninstall", "-y", "onnxruntime-gpu", "onnxruntime"], check=False, capture_output=quiet)
+                dml_res = subprocess.run([sys.executable, "-m", "pip", "install", dml_pkg], check=False, capture_output=quiet)
+            if dml_res.returncode == 0:
+                importlib.invalidate_caches()
+                return {"status": "installed", "package": dml_pkg, "vendor": target_vendor, "fallback": "directml"}
+            return {"status": "failed", "error": f"Failed to switch broken onnxruntime-gpu to {dml_pkg} (exit {dml_res.returncode})"}
         if _has_dist("onnxruntime-directml"):
             return {"status": "already_enabled", "provider": "DmlExecutionProvider"}
         if _has_dist("onnxruntime-rocm"):
@@ -653,7 +770,7 @@ def create_ort_session(model_path: str, sess_options: Any = None):
     import logging
     import onnxruntime as ort
 
-    global _ORT_FALLBACK_WARNED, _LAST_ACTIVE_ORT_PROVIDER
+    global _ORT_FALLBACK_WARNED, _LAST_ACTIVE_ORT_PROVIDER, _ORT_GPU_DISABLED
     logger = logging.getLogger("imgstd.config")
 
     providers = get_ort_providers()
@@ -666,21 +783,24 @@ def create_ort_session(model_path: str, sess_options: Any = None):
         bound = sess.get_providers()
         active = bound[0] if bound else "CPUExecutionProvider"
         _LAST_ACTIVE_ORT_PROVIDER = active
-        if providers[0] != "CPUExecutionProvider" and active == "CPUExecutionProvider" and not _ORT_FALLBACK_WARNED:
-            _ORT_FALLBACK_WARNED = True
-            logger.warning(
-                "Requested GPU provider '%s' but ONNXRuntime fell back to CPUExecutionProvider. "
-                "Run `vidstd doctor` or `vidstd setup --gpu` to verify GPU runtime.",
-                providers[0],
-            )
+        if providers[0] != "CPUExecutionProvider" and active == "CPUExecutionProvider":
+            _ORT_GPU_DISABLED = True
+            if not _ORT_FALLBACK_WARNED:
+                _ORT_FALLBACK_WARNED = True
+                logger.warning(
+                    "Requested GPU provider '%s' but ONNXRuntime fell back to CPUExecutionProvider. "
+                    "Run `vidstd setup --gpu` to switch automatically to DirectML or verify CUDA/cuDNN.",
+                    providers[0],
+                )
         return sess
     except Exception as exc:
         if providers != ["CPUExecutionProvider"]:
+            _ORT_GPU_DISABLED = True
             if not _ORT_FALLBACK_WARNED:
                 _ORT_FALLBACK_WARNED = True
                 logger.warning(
                     "GPU ONNXRuntime provider '%s' failed (%s); falling back to CPUExecutionProvider. "
-                    "Run `vidstd doctor` or `vidstd setup --gpu` to diagnose.",
+                    "Run `vidstd setup --gpu` to switch automatically to DirectML or verify CUDA/cuDNN.",
                     providers[0],
                     exc,
                 )
@@ -953,6 +1073,106 @@ def load_optional_onnx_manifest(manifest_path: Optional[str] = None) -> Optional
         if isinstance(data, dict) and isinstance(data.get("models"), dict):
             return data
     return None
+
+
+def load_smolvlm2_onnx_manifest(manifest_path: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    """Loads the repo-shipped SHA-256 manifest for Pure-ONNX SmolVLM2-500M weights."""
+    target = manifest_path or os.path.join(
+        os.path.dirname(os.path.dirname(__file__)), "spec", "smolvlm2_onnx_manifest.json"
+    )
+    if target and os.path.isfile(target):
+        with open(target, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if isinstance(data, dict) and isinstance(data.get("files"), dict):
+            return data
+    return None
+
+
+def download_smolvlm2_onnx_weights(
+    weights_dir: Optional[str] = None,
+    manifest: Optional[Dict[str, Any]] = None,
+    base_url: Optional[str] = None,
+    quiet: bool = False,
+    timeout_sec: int = 300,
+) -> Dict[str, Any]:
+    """
+    Downloads SmolVLM2-500M official quantized Pure-ONNX files (`q4`/`int8`, ~347 MB total)
+    from HuggingFace at the pinned commit revision and verifies every file's SHA-256 digest
+    before committing atomically into `weights/SmolVLM2-500M-Video-Instruct/`.
+    """
+    import urllib.request
+
+    smol_manifest = manifest if manifest is not None else load_smolvlm2_onnx_manifest()
+    if not smol_manifest or not isinstance(smol_manifest.get("files"), dict):
+        raise RuntimeError("SmolVLM2 Pure-ONNX manifest is missing or invalid.")
+
+    repo_id = str(smol_manifest.get("repo_id", SMOLVLM2_INFO["model_id"])).strip()
+    revision = str(smol_manifest.get("revision", SMOLVLM2_INFO["revision"])).strip()
+    subdir = str(smol_manifest.get("local_subdir", "SmolVLM2-500M-Video-Instruct")).strip()
+    target_root = os.path.abspath(os.path.join(weights_dir or get_weights_root(), subdir))
+    os.makedirs(target_root, exist_ok=True)
+
+    url_prefix = (base_url or f"https://huggingface.co/{repo_id}/resolve/{revision}").rstrip("/")
+    verified_files: List[str] = []
+
+    for rel_key, fmeta in smol_manifest["files"].items():
+        norm_rel = _strip_rel_prefix(rel_key)
+        if not norm_rel or ".." in norm_rel.split("/"):
+            raise RuntimeError(f"Blocked unsafe SmolVLM2 manifest path: '{rel_key}'")
+        exp_sha = str(fmeta.get("sha256", "")).lower()
+        exp_size = int(fmeta.get("size_bytes", 0))
+        if len(exp_sha) != 64:
+            raise RuntimeError(f"Invalid SHA-256 entry in SmolVLM2 manifest for '{norm_rel}'.")
+
+        dest = os.path.abspath(os.path.join(target_root, norm_rel.replace("/", os.sep)))
+        if os.path.commonpath([target_root, dest]) != target_root:
+            raise RuntimeError(f"Blocked path escape in SmolVLM2 manifest: '{rel_key}'")
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+
+        if os.path.isfile(dest) and _compute_file_sha256(dest).lower() == exp_sha:
+            verified_files.append(norm_rel)
+            continue
+
+        file_url = f"{url_prefix}/{norm_rel}"
+        if file_url.startswith("http://"):
+            raise RuntimeError(f"Refusing insecure HTTP SmolVLM2 weight URL: {file_url}")
+
+        tmp_dest = f"{dest}.tmp.{os.getpid()}"
+        max_bytes = max(exp_size, 1) if exp_size > 0 else MAX_ONNX_ARCHIVE_BYTES
+        try:
+            if not quiet:
+                mb = exp_size / 1e6
+                print(f"[*] Downloading verified SmolVLM2 ONNX asset '{norm_rel}' ({mb:.1f} MB)...", flush=True)
+            req = urllib.request.Request(file_url, headers={"User-Agent": "vidstd-setup/1.1"})
+            total_dl = 0
+            with urllib.request.urlopen(req, timeout=timeout_sec) as resp, open(tmp_dest, "wb") as out_f:
+                while True:
+                    chunk = resp.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    total_dl += len(chunk)
+                    if total_dl > max_bytes:
+                        raise RuntimeError(
+                            f"Downloaded SmolVLM2 asset '{norm_rel}' exceeded expected size ({max_bytes} bytes)."
+                        )
+                    out_f.write(chunk)
+
+            actual_sha = _compute_file_sha256(tmp_dest).lower()
+            if actual_sha != exp_sha:
+                raise RuntimeError(
+                    f"SHA-256 verification failed for SmolVLM2 asset '{norm_rel}': "
+                    f"expected {exp_sha}, got {actual_sha}"
+                )
+            os.replace(tmp_dest, dest)
+            verified_files.append(norm_rel)
+        finally:
+            if os.path.exists(tmp_dest):
+                try:
+                    os.remove(tmp_dest)
+                except OSError:
+                    pass
+
+    return {"verified": True, "path": target_root, "files": verified_files}
 
 
 def install_verified_onnx_bundle(

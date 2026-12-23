@@ -1,0 +1,24 @@
+{
+  "schema": "imgstd-smolvlm2-onnx-manifest-v1",
+  "repo_id": "HuggingFaceTB/SmolVLM2-500M-Video-Instruct",
+  "revision": "4cde9d208e19519c36917aa170fffc7e381aa0ad",
+  "local_subdir": "SmolVLM2-500M-Video-Instruct",
+  "files": {
+    "tokenizer.json": {
+      "sha256": "5ece781dc8d2b2f3e2f289ca0ae50b17cfc27dd27bfe7971bb8241e0b964331a",
+      "size_bytes": 3548256
+    },
+    "onnx/vision_encoder_q4.onnx": {
+      "sha256": "2fb71423919f04851bdac96588267e6a9db95903ca94fcd7b7a0f51b5cd53d8a",
+      "size_bytes": 66734064
+    },
+    "onnx/embed_tokens_int8.onnx": {
+      "sha256": "0e6d275190cd1cdf3339225b98b42116871ddc4e0c3210801f02bf2a1d2e164a",
+      "size_bytes": 47309344
+    },
+    "onnx/decoder_model_merged_q4.onnx": {
+      "sha256": "69561703c23810bf58cd4fe81b2427df95339a5b55743f62d1e767bd4a83a1e2",
+      "size_bytes": 229119396
+    }
+  }
+}
