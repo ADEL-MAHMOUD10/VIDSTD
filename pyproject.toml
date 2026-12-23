@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "imgstd"
-version = "1.1.0"
+version = "1.2.0"
 description = "IMGSTD & VIDSTD: Semantic-Lossless 8-bit Image/Video Codec & Non-Vision AI Reference CLI/MCP"
 readme = "README.md"
 license = { file = "LICENSE" }
