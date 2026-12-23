@@ -32,14 +32,37 @@ def _wrap_untrusted_media_text(val: object) -> str:
     return f"<media_text>{s}</media_text>"
 
 
+def _validate_output_extension(output_path: object, expected_ext: str) -> str:
+    """
+    Validates the user-supplied `-o` output filename extension BEFORE running encoding.
+    - Rejects typos/mismatched extensions (e.g. `.viddsf` instead of `.vidstd`) immediately.
+    - Auto-appends `expected_ext` when the user omits an extension completely.
+    """
+    path_str = str(output_path or "").strip()
+    if not path_str:
+        return path_str
+    root, ext = os.path.splitext(path_str)
+    exp = expected_ext.lower()
+    if not ext:
+        return f"{path_str}{exp}"
+    if ext.lower() != exp:
+        suggested = f"{root}{exp}"
+        raise ValueError(
+            f"Invalid output file extension '{ext}' in '{path_str}'. "
+            f"Expected '{exp}' (e.g. -o \"{suggested}\")."
+        )
+    return path_str
+
+
 def cmd_encode(args):
     from imgstd_project.core.config import format_startup_compute_banner
     from imgstd_project.core.encoder import encode_image
+    output_path = _validate_output_extension(args.output, ".imgstd") if args.output else None
     print(f"[*] Encoding image: {args.image_path}")
     print(format_startup_compute_banner())
     code, metrics = encode_image(
         args.image_path,
-        output_path=args.output,
+        output_path=output_path,
         scene_model=getattr(args, "model", None),
         enable_smolvlm2=_resolve_smolvlm2_flag(args),
     )
@@ -50,8 +73,8 @@ def cmd_encode(args):
     print(f"    - Original Size: {metrics['original_bytes']:,} bytes")
     print(f"    - IMGSTD Size:   {metrics['encoded_bytes']:,} bytes ({metrics['compression_ratio']}x)")
     print(f"    - SHA-256 Seal:  {metrics['sha256']}")
-    if args.output:
-        print(f"[+] Saved IMGSTD code to: {args.output}")
+    if output_path:
+        print(f"[+] Saved IMGSTD code to: {output_path}")
     else:
         print("\n--- Preview of IMGSTD code ---")
         lines = code.split("\n")
@@ -196,12 +219,14 @@ def cmd_vid_encode(args):
     from imgstd_project.core.video_codec import encode_video_to_vidstd
     sem_only = getattr(args, "semantic_only", False)
     mode_label = "semantic reference" if sem_only else "video"
-    print(f"[*] Encoding {mode_label}: {args.input_video}")
-    print(format_startup_compute_banner())
     output_path = args.output
     if not output_path:
         base = os.path.splitext(os.path.basename(args.input_video))[0]
         output_path = f"{base}.vidstd"
+    else:
+        output_path = _validate_output_extension(output_path, ".vidstd")
+    print(f"[*] Encoding {mode_label}: {args.input_video}")
+    print(format_startup_compute_banner())
 
     max_f = getattr(args, "max_frames", None)
     sample_fps = getattr(args, "sample_fps", None)
@@ -989,6 +1014,9 @@ def main():
     args = parser.parse_args()
     try:
         args.func(args)
+    except KeyboardInterrupt:
+        print("\n[!] Cancelled by user (Ctrl+C).", file=sys.stderr, flush=True)
+        sys.exit(130)
     except (FileNotFoundError, ValueError, IndexError, RuntimeError) as err:
         print(f"[!] Error: {err}", file=sys.stderr)
         sys.exit(1)

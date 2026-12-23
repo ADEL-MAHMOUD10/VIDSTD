@@ -2307,3 +2307,29 @@ class TestSecurityReviewHardening:
         eng_fb = ocr_mod._build_rapidocr_with_ort_gpu()
         assert eng_fb is not None
         assert rocr_utils.OrtInferSession.__init__ is orig_init
+
+    def test_cli_output_extension_validation_and_ctrl_c_handling(self, monkeypatch, capsys):
+        import sys
+        from imgstd_project import cli as cli_mod
+
+        # 1. Valid extensions & auto-append when omitted
+        assert cli_mod._validate_output_extension("movie.vidstd", ".vidstd") == "movie.vidstd"
+        assert cli_mod._validate_output_extension("movie.VIDSTD", ".vidstd") == "movie.VIDSTD"
+        assert cli_mod._validate_output_extension("movie", ".vidstd") == "movie.vidstd"
+        assert cli_mod._validate_output_extension("photo", ".imgstd") == "photo.imgstd"
+
+        # 2. Invalid/typo extensions rejected immediately with helpful suggestion
+        with pytest.raises(ValueError, match=r"Invalid output file extension '\.viddsf'.*outvidvlm11\.vidstd"):
+            cli_mod._validate_output_extension("outvidvlm11.viddsf", ".vidstd")
+        with pytest.raises(ValueError, match=r"Invalid output file extension '\.jpg'.*photo\.imgstd"):
+            cli_mod._validate_output_extension("photo.jpg", ".imgstd")
+
+        # 3. Graceful Ctrl+C (KeyboardInterrupt) exits with 130 and no raw traceback
+        monkeypatch.setattr(sys, "argv", ["vidstd", "models"])
+        monkeypatch.setattr(cli_mod, "cmd_models", lambda _a: (_ for _ in ()).throw(KeyboardInterrupt()))
+        with pytest.raises(SystemExit) as exc_info:
+            cli_mod.main()
+        assert exc_info.value.code == 130
+        err = capsys.readouterr().err
+        assert "Cancelled by user (Ctrl+C)" in err
+        assert "Traceback" not in err
