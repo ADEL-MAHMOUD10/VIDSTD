@@ -33,8 +33,10 @@ def _wrap_untrusted_media_text(val: object) -> str:
 
 
 def cmd_encode(args):
+    from imgstd_project.core.config import format_startup_compute_banner
     from imgstd_project.core.encoder import encode_image
     print(f"[*] Encoding image: {args.image_path}")
+    print(format_startup_compute_banner())
     code, metrics = encode_image(
         args.image_path,
         output_path=args.output,
@@ -42,6 +44,7 @@ def cmd_encode(args):
         enable_smolvlm2=_resolve_smolvlm2_flag(args),
     )
     print(f"[+] Encoding complete in {metrics['total_encode_time_ms']} ms")
+    print(f"    - Processed On:  {metrics.get('execution_summary', 'CPU (CPUExecutionProvider)')}")
     print(f"    - Scene Model:   {metrics.get('scene_model')} (SmolVLM2: {'ON' if metrics.get('smolvlm2_enabled') else 'OFF'})")
     print(f"    - Dimensions:    {metrics['width']}x{metrics['height']} ({metrics['channels']} channels)")
     print(f"    - Original Size: {metrics['original_bytes']:,} bytes")
@@ -189,10 +192,12 @@ def cmd_roundtrip(args):
 # =====================================================================
 
 def cmd_vid_encode(args):
+    from imgstd_project.core.config import format_startup_compute_banner
     from imgstd_project.core.video_codec import encode_video_to_vidstd
     sem_only = getattr(args, "semantic_only", False)
     mode_label = "semantic reference" if sem_only else "video"
     print(f"[*] Encoding {mode_label}: {args.input_video}")
+    print(format_startup_compute_banner())
     output_path = args.output
     if not output_path:
         base = os.path.splitext(os.path.basename(args.input_video))[0]
@@ -220,6 +225,7 @@ def cmd_vid_encode(args):
     )
     print(f"[+] Video encoding finished in {metrics['encode_time_ms']} ms")
     print(f"    - Saved to:          {output_path}")
+    print(f"    - Processed On:      {metrics.get('execution_summary', 'CPU (CPUExecutionProvider)')}")
     print(f"    - Scene Model:       {metrics.get('scene_model')} (SmolVLM2: {'ON' if metrics.get('smolvlm2_enabled') else 'OFF'})")
     print(f"    - Mode:              {'SEMANTIC_REF (Lightweight AI Reference)' if sem_only else 'LOSSLESS (Bit-Exact)'}")
     print(f"    - Total Frames:      {metrics['total_frames']} ({metrics['duration_sec']}s @ {metrics['fps']} FPS)")

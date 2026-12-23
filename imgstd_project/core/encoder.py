@@ -354,6 +354,9 @@ class IMGSTDEncoder:
                 float(precomputed_clip.get("subject_sim", 0.0)),
             ), 3)
 
+        from .config import get_ort_execution_summary
+        exec_info = get_ort_execution_summary()
+
         metrics = {
             "width": w,
             "height": h,
@@ -371,6 +374,11 @@ class IMGSTDEncoder:
             "scene_model": self.scene_model,
             "smolvlm2_enabled": self.enable_smolvlm2,
             "scene_confidence": scene_conf,
+            "execution_device": exec_info["device"],
+            "execution_summary": exec_info["display"],
+            "ort_provider": exec_info["provider"],
+            "gpu_detected": exec_info["gpu_detected"],
+            "gpu_name": exec_info["gpu_name"],
         }
 
         return imgstd_code, metrics

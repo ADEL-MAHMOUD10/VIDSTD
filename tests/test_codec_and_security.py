@@ -1755,6 +1755,41 @@ class TestSecurityReviewHardening:
         assert cfg_mod._ORT_GPU_DISABLED is True
         assert cfg_mod.get_ort_providers() == ["CPUExecutionProvider"]
 
+    def test_truthful_gpu_detected_banner_and_execution_summary(self, monkeypatch):
+        from imgstd_project.core import config as cfg_mod
+
+        # Case 1: GPU hardware detected AND session genuinely bound DmlExecutionProvider
+        monkeypatch.setattr(cfg_mod, "detect_gpu_info", lambda refresh=False: {"detected": True, "vendor": "nvidia", "name": "Mock Discrete GPU"})
+        monkeypatch.setattr(cfg_mod, "get_ort_providers", lambda: ["DmlExecutionProvider", "CPUExecutionProvider"])
+        banner_gpu = cfg_mod.format_startup_compute_banner()
+        assert "GPU detected: Mock Discrete GPU" in banner_gpu
+        assert "DmlExecutionProvider" in banner_gpu
+
+        monkeypatch.setattr(cfg_mod, "_BOUND_ORT_PROVIDERS", ["DmlExecutionProvider", "DmlExecutionProvider"])
+        monkeypatch.setattr(cfg_mod, "_LAST_ACTIVE_ORT_PROVIDER", "DmlExecutionProvider")
+        summary_gpu = cfg_mod.get_ort_execution_summary()
+        assert summary_gpu["device"] == "GPU"
+        assert summary_gpu["used_gpu"] is True
+        assert summary_gpu["display"] == "GPU (Mock Discrete GPU via DmlExecutionProvider)"
+
+        # Case 2: GPU hardware exists, BUT sessions fell back to CPU -> MUST report CPU honestly!
+        monkeypatch.setattr(cfg_mod, "_BOUND_ORT_PROVIDERS", ["CPUExecutionProvider"])
+        monkeypatch.setattr(cfg_mod, "_LAST_ACTIVE_ORT_PROVIDER", "CPUExecutionProvider")
+        summary_fallback = cfg_mod.get_ort_execution_summary()
+        assert summary_fallback["device"] == "CPU"
+        assert summary_fallback["used_gpu"] is False
+        assert "CPU" in summary_fallback["display"]
+        assert "GPU detected but not used" in summary_fallback["display"]
+
+        # Case 3: CPU-only host (no GPU)
+        monkeypatch.setattr(cfg_mod, "detect_gpu_info", lambda refresh=False: {"detected": False, "vendor": None, "name": None})
+        monkeypatch.setattr(cfg_mod, "get_ort_providers", lambda: ["CPUExecutionProvider"])
+        banner_cpu = cfg_mod.format_startup_compute_banner()
+        assert "Compute Device: CPU" in banner_cpu
+        summary_cpu = cfg_mod.get_ort_execution_summary()
+        assert summary_cpu["device"] == "CPU"
+        assert summary_cpu["display"] == "CPU (CPUExecutionProvider)"
+
     def test_stt_panns_guided_speech_windows_prevent_gap_collapse(self, monkeypatch, tmp_path):
         import sys
         import types

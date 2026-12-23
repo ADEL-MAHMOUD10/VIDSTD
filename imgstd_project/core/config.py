@@ -497,6 +497,15 @@ ONNX_RELEASE_BUNDLE_URL = os.environ.get("IMGSTD_ONNX_RELEASE_URL") or _default_
 
 
 _ORT_GPU_DISABLED = False
+_GPU_INFO_CACHE: Optional[Dict[str, Any]] = None
+_BOUND_ORT_PROVIDERS: List[str] = []
+_GPU_ORT_PROVIDERS = {
+    "CUDAExecutionProvider",
+    "DmlExecutionProvider",
+    "ROCMExecutionProvider",
+    "CoreMLExecutionProvider",
+    "TensorrtExecutionProvider",
+}
 
 
 def get_ort_providers() -> List[str]:
@@ -521,14 +530,40 @@ def get_ort_providers() -> List[str]:
     return ["CPUExecutionProvider"]
 
 
-def detect_gpu_vendor() -> Optional[str]:
-    """Detects local GPU vendor ('nvidia', 'amd', or None) without importing PyTorch."""
+def detect_gpu_info(refresh: bool = False) -> Dict[str, Any]:
+    """
+    Detects real local GPU hardware (`detected`, `vendor`, `name`) without importing PyTorch.
+    Cached per process so repeated CLI/encoder calls incur zero subprocess overhead.
+    """
+    global _GPU_INFO_CACHE
+    if _GPU_INFO_CACHE is not None and not refresh:
+        return dict(_GPU_INFO_CACHE)
+
     import shutil
     import subprocess
     import sys
 
+    info: Dict[str, Any] = {"detected": False, "vendor": None, "name": None}
+
     if shutil.which("nvidia-smi"):
-        return "nvidia"
+        gpu_name = "NVIDIA GPU"
+        try:
+            res = subprocess.run(
+                ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=False,
+            )
+            lines = [ln.strip() for ln in (res.stdout or "").splitlines() if ln.strip()]
+            if lines:
+                gpu_name = lines[0]
+        except Exception:
+            pass
+        info = {"detected": True, "vendor": "nvidia", "name": gpu_name}
+        _GPU_INFO_CACHE = info
+        return dict(info)
+
     if sys.platform == "win32":
         try:
             res = subprocess.run(
@@ -536,23 +571,93 @@ def detect_gpu_vendor() -> Optional[str]:
                     "powershell",
                     "-NoProfile",
                     "-Command",
-                    "(Get-CimInstance Win32_VideoController | Select-Object -ExpandProperty Name) -join ';'",
+                    "(Get-CimInstance Win32_VideoController | Select-Object -ExpandProperty Name) -join '`n'",
                 ],
                 capture_output=True,
                 text=True,
                 timeout=3,
                 check=False,
             )
-            names = (res.stdout or "").lower()
-            if "nvidia" in names:
-                return "nvidia"
-            if "amd" in names or "radeon" in names:
-                return "amd"
+            adapters = [ln.strip() for ln in (res.stdout or "").splitlines() if ln.strip()]
+            skip_terms = ("microsoft basic display", "remote display", "virtual", "parsec", "citrix")
+            real_adapters = [a for a in adapters if not any(t in a.lower() for t in skip_terms)]
+            for a in real_adapters:
+                if "nvidia" in a.lower():
+                    info = {"detected": True, "vendor": "nvidia", "name": a}
+                    break
+            if not info["detected"]:
+                for a in real_adapters:
+                    if "amd" in a.lower() or "radeon" in a.lower():
+                        info = {"detected": True, "vendor": "amd", "name": a}
+                        break
+            if not info["detected"]:
+                for a in real_adapters:
+                    if "intel" in a.lower() and "arc" in a.lower():
+                        info = {"detected": True, "vendor": "intel", "name": a}
+                        break
         except Exception:
             pass
     elif shutil.which("rocm-smi") or os.path.exists("/dev/kfd"):
-        return "amd"
-    return None
+        info = {"detected": True, "vendor": "amd", "name": "AMD ROCm GPU"}
+
+    _GPU_INFO_CACHE = info
+    return dict(info)
+
+
+def detect_gpu_vendor() -> Optional[str]:
+    """Detects local GPU vendor ('nvidia', 'amd', or None) without importing PyTorch."""
+    v = detect_gpu_info().get("vendor")
+    return v if v in ("nvidia", "amd") else None
+
+
+def format_startup_compute_banner() -> str:
+    """Returns a truthful startup status line reporting detected GPU hardware and preferred ORT provider."""
+    ginfo = detect_gpu_info()
+    provs = get_ort_providers()
+    top_prov = provs[0] if provs else "CPUExecutionProvider"
+    if ginfo.get("detected"):
+        gname = ginfo.get("name") or "GPU"
+        if top_prov in _GPU_ORT_PROVIDERS:
+            return f"[*] GPU detected: {gname} (ONNX Runtime: {top_prov})"
+        return f"[*] GPU detected: {gname} (ONNX Runtime: {top_prov} — run `vidstd setup --gpu` to enable GPU)"
+    return f"[*] Compute Device: CPU (ONNX Runtime: {top_prov})"
+
+
+def get_ort_execution_summary() -> Dict[str, Any]:
+    """
+    Reports the REAL compute device actually used by ONNX Runtime sessions during execution
+    (never fakes GPU usage when sessions fell back to CPUExecutionProvider).
+    """
+    ginfo = detect_gpu_info()
+    bound_unique: List[str] = []
+    for p in _BOUND_ORT_PROVIDERS:
+        if p and p not in bound_unique:
+            bound_unique.append(p)
+    if not bound_unique and _LAST_ACTIVE_ORT_PROVIDER:
+        bound_unique.append(_LAST_ACTIVE_ORT_PROVIDER)
+
+    gpu_bound = [p for p in bound_unique if p in _GPU_ORT_PROVIDERS]
+    used_gpu = bool(gpu_bound)
+    active_prov = gpu_bound[0] if used_gpu else (bound_unique[0] if bound_unique else "CPUExecutionProvider")
+    gname = ginfo.get("name")
+
+    if used_gpu:
+        display = f"GPU ({gname} via {active_prov})" if gname else f"GPU ({active_prov})"
+    else:
+        if ginfo.get("detected"):
+            display = f"CPU ({active_prov} — GPU detected but not used)"
+        else:
+            display = f"CPU ({active_prov})"
+
+    return {
+        "device": "GPU" if used_gpu else "CPU",
+        "used_gpu": used_gpu,
+        "provider": active_prov,
+        "bound_providers": bound_unique,
+        "gpu_detected": bool(ginfo.get("detected")),
+        "gpu_name": gname,
+        "display": display,
+    }
 
 
 def _build_tiny_probe_onnx() -> bytes:
@@ -783,6 +888,7 @@ def create_ort_session(model_path: str, sess_options: Any = None):
         bound = sess.get_providers()
         active = bound[0] if bound else "CPUExecutionProvider"
         _LAST_ACTIVE_ORT_PROVIDER = active
+        _BOUND_ORT_PROVIDERS.append(active)
         if providers[0] != "CPUExecutionProvider" and active == "CPUExecutionProvider":
             _ORT_GPU_DISABLED = True
             if not _ORT_FALLBACK_WARNED:
@@ -807,6 +913,7 @@ def create_ort_session(model_path: str, sess_options: Any = None):
             kwargs["providers"] = ["CPUExecutionProvider"]
             sess = ort.InferenceSession(model_path, **kwargs)
             _LAST_ACTIVE_ORT_PROVIDER = "CPUExecutionProvider"
+            _BOUND_ORT_PROVIDERS.append("CPUExecutionProvider")
             return sess
         raise
 

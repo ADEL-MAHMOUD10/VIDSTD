@@ -698,6 +698,9 @@ class VideoEncoder:
 
         t_elapsed = (time.perf_counter() - t_start) * 1000.0
 
+        from .config import get_ort_execution_summary
+        exec_info = get_ort_execution_summary()
+
         metrics = {
             "total_frames": total_frames,
             "duration_sec": duration_sec,
@@ -716,6 +719,11 @@ class VideoEncoder:
             "transcript_source": transcript_source,
             "scene_model": self.scene_model,
             "smolvlm2_enabled": self.enable_smolvlm2,
+            "execution_device": exec_info["device"],
+            "execution_summary": exec_info["display"],
+            "ort_provider": exec_info["provider"],
+            "gpu_detected": exec_info["gpu_detected"],
+            "gpu_name": exec_info["gpu_name"],
             "timeline_summary": tracker.to_json_summary()
         }
 
