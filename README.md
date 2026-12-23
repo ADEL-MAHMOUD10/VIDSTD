@@ -2,7 +2,7 @@
 
 ![IMGSTD & VIDSTD — Let Any Non-Vision Model See Images & Video](assets/hero-banner.jpg)
 
-# IMGSTD & VIDSTD (v1.1)
+# IMGSTD & VIDSTD (v1.2)
 
 **Semantic-Lossless 8-bit Media Index & Non-Vision AI Reference CLI / MCP Toolkit**
 
@@ -17,7 +17,11 @@
 > ```bash
 > vidstd vid-ref "video.mp4" --smolvlm2 --stt -o "video_ref.vidstd"
 > ```
-> For maximum speed (default lightweight Pure-ONNX), omit `--smolvlm2 --stt`:
+> **Recommended Fast Mode (Best Speed-to-Quality — add `--stt`!):** `--stt` makes a **huge difference** for any video with dialogue/narration, runs **in parallel with `0.00s` extra wait time** on GPUs and multi-core CPUs, and **auto-skips** whenever subtitles exist or PANNs detects no speech:
+> ```bash
+> vidstd vid-ref "video.mp4" --stt -o "video_ref.vidstd"
+> ```
+> For minimum disk/model footprint (visual + OCR + PANNs audio + subtitles only), omit `--stt`:
 > ```bash
 > vidstd vid-ref "video.mp4" -o "video_ref.vidstd"
 > ```
@@ -56,9 +60,38 @@
 
 ---
 
-## Measured Benchmarks (CPU Reference)
+## Recommended Specs & Fastest Commands
 
-Measured on Windows 11, 12-core x86_64 CPU-only (`PyTorch CPU`), comparing standard uncompressed raw buffer, PNG (`cv2.imwrite`), and full lossless `IMGSTD::V04` output:
+`VIDSTD` runs **Pure-ONNX** (zero PyTorch required) with **~199 MB** core weights (`~546 MB` with optional `SmolVLM2` + `faster-whisper tiny`):
+
+| Tier | Typical Hardware | Recommended Command | Why It's Best |
+|---|---|---|---|
+| **Recommended (Best & Fastest)** | NVIDIA GPU (`6–8 GB+ VRAM`, e.g. RTX 3060 / 3070 / 4060+), `16 GB RAM`, `vidstd setup --gpu` | `vidstd vid-ref "video.mp4" --smolvlm2 --stt -o "video_ref.vidstd"` | Runs **all 7 models natively on CUDA 12** (`NVDEC` decode + `YOLO11n-seg` + `YOLO-World` + `RapidOCR` + `MobileCLIP2` + `SmolVLM2` + parallel `faster-whisper`). |
+| **Balanced Laptop (AMD / Intel iGPU)** | 8–12 core CPU + Radeon / Iris Xe iGPU, `8–16 GB RAM` | `vidstd vid-ref "video.mp4" --stt -o "video_ref.vidstd"` | Fast `~5–6x` realtime speed; `YOLO11n-seg` auto-benchmarks DML vs CPU, and `--stt` runs in parallel with virtually zero overhead. *(Add `--smolvlm2` only when you want generative captions and don't mind waiting.)* |
+| **Minimum (CPU-Only / Low-End PC)** | 4-core CPU, `4–8 GB RAM`, no dedicated GPU | `vidstd vid-ref "video.mp4" --stt -o "video_ref.vidstd"` | Uses default `mobileclip2-s0` (~93 MB RAM), `ffmpeg-cpu (noref)` + `640px` proxy scan, and `faster-whisper tiny (int8)`. Skip `--smolvlm2` on weak CPUs. |
+
+> **Why we strongly recommend `--stt`:** Speech transcript adds massive semantic context for non-vision LLMs — even a `tiny` `faster-whisper` pass captures dialogue, names, numbers, and plot details that visuals alone cannot show. If your video already has `.srt`/`.vtt` or embedded subtitles (or has no speech per `PANNs`), **`--stt` skips Whisper automatically** in `<50 ms`.
+
+---
+
+## Measured Benchmarks (v1.2.0 Real-World Video & Image)
+
+### Video Semantic Reference (`vidstd vid-ref`, 5-minute 1080p clips)
+
+| Hardware | Clip (5 min, `1920x1080 @ 23.976 FPS`) | Mode / Flags | Scenes / I-Frames / P-Frames | Output Size | Total Time | Speed vs Realtime | Notes / Breakdown |
+|---|---|---|---|---|---|---|---|
+| **RTX 3070** (`CUDA 12` / `NVDEC`) | *Interstellar* (`7,224` frames) | `--smolvlm2 --stt` (`mobileclip2-s2`) | `7` / `16` / `628` (`92` STT segs) | **`25.4 KB`** | **`65.5 s`** | **`4.6x` faster** | `Decode=15.8s \| KF=1.7s \| Vision=20.8s \| Track=1.1s \| Audio=1.3s \| SmolVLM2=21.9s \| STT=9.9s (wait 0.00s)` |
+| **RTX 3070** (`CUDA 12` / `NVDEC`) | *Interstellar* (`7,224` frames) | `--smolvlm2 --stt` (5 cuts, pre-refresh) | `5` / `5` / `639` (`92` STT segs) | **`21.8 KB`** | **`42.5 s`** | **`7.1x` faster** | `Decode=14.6s \| KF=0.5s \| Vision=11.5s \| Track=0.9s \| Audio=1.3s \| SmolVLM2=11.6s \| STT=7.8s (wait 0.00s)` |
+| **RTX 3070** (`DirectML` before CUDA 12) | *Interstellar* (`7,224` frames) | `--smolvlm2 --stt` (baseline) | `5` / `5` / `639` | `21.0 KB` | `234.1 s` | `1.3x` faster | Legacy DirectML baseline (**`5.5x` slower** than CUDA 12) |
+| **RTX 3070** (`DirectML`) | *Interstellar* (`7,224` frames) | default fast (`mobileclip2-s2`) | `5` / `5` / `639` | **`12.0 KB`** | **`27.3 s`** | **`11.0x` faster** | `258.3 FPS` peak timeline speed |
+| **AMD Radeon iGPU Laptop** (`DML` + `ffmpeg-cpu noref`) | *Dune* action montage (`7,252` frames) | default fast (`mobileclip2-s0`) | **`53`** / **`56`** / `651` (`165` audio evts) | **`61.8 KB`** | **`48.7 s`** | **`6.2x` faster** | `Decode=0.16s \| KF=4.5s \| Vision=31.7s \| Track=2.6s \| Audio=1.5s` |
+| **AMD Radeon iGPU Laptop** (`DML` + `CPU`) | *Dune* action montage (`7,252` frames) | `--smolvlm2 --stt` (`v1.2.0`) | **`53`** / **`56`** / `651` (`29` STT segs) | **`71.7 KB`** | **`606.0 s`** (`10.1m`) | `0.5x` realtime | Down from **`1,085.1 s` (`18.1m`)** pre-`v1.2.0` (`-8 min` saved via CPU anti-thrashing + `<2s` VLM guard!) |
+
+*(Both `RTX 3070` and `AMD iGPU Laptop` also pass `faster-whisper` in parallel when compatible — `wait 0.00s` on CUDA and when `--smolvlm2` is off.)*
+
+### Image Lossless & CPU Reference Benchmarks
+
+Measured on Windows 11, 12-core x86_64 CPU-only, comparing standard uncompressed raw buffer, PNG (`cv2.imwrite`), and full lossless `IMGSTD::V04` output:
 
 | Workload | Resolution | Raw Size | PNG Size | IMGSTD Size | vs PNG | vs Raw | Encode Time | Inspect (`O(1)`) | Decode Time | MSE |
 |---|---|---|---|---|---|---|---|---|---|---|
