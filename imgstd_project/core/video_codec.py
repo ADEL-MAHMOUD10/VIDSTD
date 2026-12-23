@@ -168,13 +168,18 @@ class VideoEncoder:
         est_str = f" / {total_est}" if total_est > 0 else ""
         mode_tag = f" | Mode: SEMANTIC_REF (~{self.sample_fps} FPS)" if self.semantic_only else ""
 
+        t_audio_ms = 0.0
+        t_smolvlm2_ms = 0.0
+        t_transcript_ms = 0.0
         pre_audio: Optional[Dict[str, Any]] = None
         audio_peak_times: List[float] = []
         audio_peak_ptr = 0
         if self.enable_audio and isinstance(video_input, str) and os.path.exists(video_input):
             try:
                 from .audio_panns import analyze_audio_track
+                _ta0 = time.perf_counter()
                 pre_audio = analyze_audio_track(video_input)
+                t_audio_ms += (time.perf_counter() - _ta0) * 1000.0
                 if pre_audio.get("has_audio"):
                     audio_peak_times = list(pre_audio.get("peak_times", []))
                     audio_display = f"True (PANNs-ONNX, {len(audio_peak_times)} peaks)"
@@ -221,7 +226,7 @@ class VideoEncoder:
                 del candidates[max_count:]
 
         def _finalize_scene_vlm_caption(scene_end_f: int):
-            nonlocal scene_audio_peak_frame
+            nonlocal scene_audio_peak_frame, t_smolvlm2_ms
             if not tracker.scenes:
                 return
 
@@ -289,7 +294,9 @@ class VideoEncoder:
                         mid_pos = len(burst) // 2
                         for offset_i, p_frm in enumerate(peak_frames_for_vlm[:3]):
                             burst.insert(mid_pos + offset_i, p_frm)
+                    _tv0 = time.perf_counter()
                     clip_caption = vlm.caption_video_clip(burst[:6], fps=fps)
+                    t_smolvlm2_ms += (time.perf_counter() - _tv0) * 1000.0
                     if clip_caption and "Empty video sequence" not in clip_caption:
                         tracker.scenes[-1].context = clip_caption
                 except Exception as exc:
@@ -539,6 +546,7 @@ class VideoEncoder:
             if isinstance(video_input, str) and os.path.exists(video_input) and (self.extract_subtitles or self.enable_stt):
                 try:
                     from .transcript import extract_video_transcript
+                    _tt0 = time.perf_counter()
                     trn_res = extract_video_transcript(
                         video_input,
                         enable_stt=self.enable_stt,
@@ -548,6 +556,7 @@ class VideoEncoder:
                         pre_audio=pre_audio,
                         auto_install_deps=self.auto_install_stt,
                     )
+                    t_transcript_ms += (time.perf_counter() - _tt0) * 1000.0
                     transcript_source = str(trn_res.get("source", "disabled"))
                     if trn_res.get("has_transcript") and trn_res.get("segments"):
                         tracker.set_transcript_segments(trn_res["segments"])
@@ -697,6 +706,7 @@ class VideoEncoder:
                     logger.warning("Failed to remove temporary GOP file '%s' (%s).", tmp_gop_path, exc)
 
         t_elapsed = (time.perf_counter() - t_start) * 1000.0
+        t_decode_vision_ms = max(0.0, t_elapsed - t_audio_ms - t_smolvlm2_ms - t_transcript_ms)
 
         from .config import get_ort_execution_summary
         exec_info = get_ort_execution_summary()
@@ -712,6 +722,12 @@ class VideoEncoder:
             "p_frames": p_frame_count,
             "s_frames": s_frame_count,
             "encode_time_ms": round(t_elapsed, 2),
+            "timing_breakdown_ms": {
+                "decode_vision_ms": round(t_decode_vision_ms, 1),
+                "audio_panns_ms": round(t_audio_ms, 1),
+                "smolvlm2_ms": round(t_smolvlm2_ms, 1),
+                "transcript_stt_ms": round(t_transcript_ms, 1),
+            },
             "stream_sha256": stream_sha,
             "output_size_bytes": output_size_bytes,
             "audio_events_count": audio_events_count,

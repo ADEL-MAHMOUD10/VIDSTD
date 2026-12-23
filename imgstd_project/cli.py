@@ -237,6 +237,16 @@ def cmd_vid_encode(args):
     print(f"    - Scene Count:       {metrics['scene_count']}")
     print(f"    - Stream SHA-256:    {metrics['stream_sha256']}")
     print(f"    - Output File Size:  {metrics['output_size_bytes'] / 1024.0:.1f} KB")
+    tb = metrics.get("timing_breakdown_ms")
+    if isinstance(tb, dict):
+        parts = [f"Decode/Vision={tb.get('decode_vision_ms', 0.0) / 1000.0:.2f}s"]
+        if tb.get("audio_panns_ms", 0.0) > 0:
+            parts.append(f"Audio(PANNs)={tb['audio_panns_ms'] / 1000.0:.2f}s")
+        if tb.get("smolvlm2_ms", 0.0) > 0:
+            parts.append(f"SmolVLM2={tb['smolvlm2_ms'] / 1000.0:.2f}s")
+        if tb.get("transcript_stt_ms", 0.0) > 0:
+            parts.append(f"Transcript/STT={tb['transcript_stt_ms'] / 1000.0:.2f}s")
+        print(f"    - Timing Breakdown:  {' | '.join(parts)}")
 
 
 def cmd_vid_decode(args):
