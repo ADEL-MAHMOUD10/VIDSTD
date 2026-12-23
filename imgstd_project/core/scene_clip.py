@@ -370,6 +370,24 @@ class MobileCLIPSceneAnalyzer:
         if bank_ready and self._try_load_cached_visual(cache_dir):
             return True
 
+        # Auto-fetch SHA-256-verified Pure-ONNX optional bundle (zero PyTorch / open_clip required)
+        if os.environ.get("IMGSTD_DISABLE_AUTO_DOWNLOAD", "").lower() not in ("1", "true", "yes"):
+            try:
+                from .config import download_optional_onnx_model, get_weights_root, load_optional_onnx_manifest
+                opt_manifest = load_optional_onnx_manifest()
+                if opt_manifest and self.open_clip_name in (opt_manifest.get("models") or {}):
+                    download_optional_onnx_model(
+                        self.open_clip_name,
+                        weights_dir=get_weights_root(),
+                        manifest=opt_manifest,
+                    )
+                    bank_ready = self._load_prompt_bank_only(cache_path)
+                    if bank_ready and self._try_load_cached_visual(cache_dir):
+                        return True
+            except Exception as exc:
+                self._last_error = f"{type(exc).__name__}: {exc}"
+                logger.warning("Optional Pure-ONNX auto-download failed for '%s' (%s).", self.open_clip_name, exc)
+
         if not _ensure_torch_imported():
             return False
 

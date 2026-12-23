@@ -330,6 +330,34 @@ def download_model_weights(model_id: str, quiet: bool = False, auto_install_deps
     if was_cached and analyzer._load_prompt_bank_only(cache_file) and (os.path.exists(onnx_file) or os.path.exists(ts_file)):
         return {"model_id": canon_id, "status": "already_ready", "downloaded": False, "path": cache_file, "elapsed_ms": 0.0}
 
+    # Prefer SHA-256-verified Pure-ONNX optional model bundle (zero PyTorch / open_clip required)
+    if not (os.path.exists(onnx_file) and os.path.exists(cache_file)):
+        opt_manifest = load_optional_onnx_manifest()
+        if opt_manifest and meta["open_clip_name"] in (opt_manifest.get("models") or {}):
+            try:
+                opt_res = download_optional_onnx_model(
+                    meta["open_clip_name"],
+                    weights_dir=get_weights_root(),
+                    manifest=opt_manifest,
+                    quiet=quiet,
+                )
+                analyzer._load_attempted = False
+                elapsed = round((time.perf_counter() - t0) * 1000.0, 1)
+                if not quiet:
+                    print(f"[+] '{canon_id}' Pure-ONNX bundle is ready ({elapsed} ms).")
+                return {
+                    "model_id": canon_id,
+                    "status": "downloaded_onnx",
+                    "downloaded": True,
+                    "format": "onnx",
+                    "path": os.path.join(get_weights_root(), meta["open_clip_name"]),
+                    "files": opt_res.get("files", []),
+                    "elapsed_ms": elapsed,
+                }
+            except Exception as exc:
+                if not quiet:
+                    print(f"[!] Optional Pure-ONNX download skipped for '{canon_id}' ({exc}); falling back to OpenCLIP.")
+
     if not quiet:
         msg = "Building prompt bank cache" if was_cached else f"Downloading {meta['open_clip_name']} ({meta['weights_size']})"
         print(f"[*] {msg} for '{canon_id}'...")
@@ -384,6 +412,9 @@ def download_model_weights(model_id: str, quiet: bool = False, auto_install_deps
 MAX_ONNX_ARCHIVE_BYTES = 512 * 1024 * 1024
 MAX_ONNX_ENTRY_BYTES = 256 * 1024 * 1024
 MAX_ONNX_TOTAL_EXTRACTED_BYTES = 1024 * 1024 * 1024
+MAX_OPTIONAL_ONNX_ARCHIVE_BYTES = 2 * 1024 * 1024 * 1024
+MAX_OPTIONAL_ONNX_ENTRY_BYTES = 2 * 1024 * 1024 * 1024
+MAX_OPTIONAL_ONNX_TOTAL_EXTRACTED_BYTES = 2500 * 1024 * 1024
 
 
 def _strip_rel_prefix(raw_name: str) -> str:
@@ -911,11 +942,27 @@ def load_pinned_onnx_manifest(manifest_path: Optional[str] = None) -> Optional[D
     return None
 
 
+def load_optional_onnx_manifest(manifest_path: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    """Loads the repo-shipped SHA-256 manifest for optional Pure-ONNX MobileCLIP2 variants."""
+    target = manifest_path or os.path.join(
+        os.path.dirname(os.path.dirname(__file__)), "spec", "optional_onnx_manifest.json"
+    )
+    if target and os.path.isfile(target):
+        with open(target, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if isinstance(data, dict) and isinstance(data.get("models"), dict):
+            return data
+    return None
+
+
 def install_verified_onnx_bundle(
     archive_path: str,
     weights_dir: Optional[str] = None,
     manifest: Optional[Dict[str, Any]] = None,
     quiet: bool = False,
+    max_archive_bytes: Optional[int] = None,
+    max_entry_bytes: Optional[int] = None,
+    max_total_extracted_bytes: Optional[int] = None,
 ) -> Dict[str, Any]:
     """
     Safely extracts a Pure-ONNX release zip into a temporary staging directory, verifies
@@ -926,6 +973,10 @@ def install_verified_onnx_bundle(
     import shutil
     import tempfile
     import zipfile
+
+    arch_limit = int(max_archive_bytes or MAX_ONNX_ARCHIVE_BYTES)
+    entry_limit = int(max_entry_bytes or MAX_ONNX_ENTRY_BYTES)
+    total_limit = int(max_total_extracted_bytes or MAX_ONNX_TOTAL_EXTRACTED_BYTES)
 
     target_weights = os.path.abspath(weights_dir or get_weights_root())
     os.makedirs(target_weights, exist_ok=True)
@@ -944,8 +995,8 @@ def install_verified_onnx_bundle(
     verified_files: List[str] = []
     total_extracted = 0
     try:
-        if os.path.getsize(archive_path) > MAX_ONNX_ARCHIVE_BYTES:
-            raise RuntimeError(f"ONNX release bundle exceeds maximum allowed archive size ({MAX_ONNX_ARCHIVE_BYTES} bytes).")
+        if os.path.getsize(archive_path) > arch_limit:
+            raise RuntimeError(f"ONNX release bundle exceeds maximum allowed archive size ({arch_limit} bytes).")
 
         with zipfile.ZipFile(archive_path, "r") as zf:
             if expected_manifest is None:
@@ -971,8 +1022,8 @@ def install_verified_onnx_bundle(
                     raise RuntimeError(f"Blocked unsafe zip path traversal entry: '{info.filename}'")
                 if norm_name == "onnx_manifest.json":
                     continue
-                if info.file_size > MAX_ONNX_ENTRY_BYTES:
-                    raise RuntimeError(f"ONNX archive entry '{norm_name}' exceeds max entry size limit ({MAX_ONNX_ENTRY_BYTES} bytes).")
+                if info.file_size > entry_limit:
+                    raise RuntimeError(f"ONNX archive entry '{norm_name}' exceeds max entry size limit ({entry_limit} bytes).")
                 dest = os.path.abspath(os.path.join(stage_dir, norm_name))
                 if os.path.commonpath([stage_dir, dest]) != stage_dir:
                     raise RuntimeError(f"Blocked unsafe zip path traversal entry: '{info.filename}'")
@@ -984,8 +1035,8 @@ def install_verified_onnx_bundle(
                 info = archive_entries[rel_key]
                 declared_size = meta.get("size_bytes")
                 max_read = min(
-                    MAX_ONNX_ENTRY_BYTES,
-                    int(declared_size) if isinstance(declared_size, (int, float)) and int(declared_size) > 0 else MAX_ONNX_ENTRY_BYTES,
+                    entry_limit,
+                    int(declared_size) if isinstance(declared_size, (int, float)) and int(declared_size) > 0 else entry_limit,
                 )
                 dest = os.path.abspath(os.path.join(stage_dir, rel_key))
                 os.makedirs(os.path.dirname(dest), exist_ok=True)
@@ -1001,9 +1052,9 @@ def install_verified_onnx_bundle(
                                 f"Decompressed ONNX entry '{rel_key}' exceeded allowed/declared size ({max_read} bytes)."
                             )
                         total_extracted += len(chunk)
-                        if total_extracted > MAX_ONNX_TOTAL_EXTRACTED_BYTES:
+                        if total_extracted > total_limit:
                             raise RuntimeError(
-                                f"Total extracted ONNX bundle size exceeded safety ceiling ({MAX_ONNX_TOTAL_EXTRACTED_BYTES} bytes)."
+                                f"Total extracted ONNX bundle size exceeded safety ceiling ({total_limit} bytes)."
                             )
                         dst.write(chunk)
 
@@ -1072,6 +1123,81 @@ def download_onnx_release_bundle(
                     )
                 out_f.write(chunk)
         return install_verified_onnx_bundle(tmp_zip, weights_dir=target_weights, manifest=manifest, quiet=quiet)
+    finally:
+        if os.path.exists(tmp_zip):
+            try:
+                os.remove(tmp_zip)
+            except OSError:
+                pass
+
+
+def download_optional_onnx_model(
+    open_clip_name: str,
+    weights_dir: Optional[str] = None,
+    manifest: Optional[Dict[str, Any]] = None,
+    release_url: Optional[str] = None,
+    quiet: bool = False,
+    timeout_sec: int = 300,
+) -> Dict[str, Any]:
+    """
+    Downloads an optional MobileCLIP2 Pure-ONNX zip (e.g. `MobileCLIP2-S2-onnx.zip`) from
+    GitHub Releases and verifies archive + per-file SHA-256 digests against `optional_onnx_manifest.json`.
+    """
+    import tempfile
+    import urllib.request
+
+    opt_manifest = manifest if manifest is not None else load_optional_onnx_manifest()
+    if not opt_manifest or not isinstance(opt_manifest.get("models"), dict):
+        raise RuntimeError("Optional ONNX manifest is missing or invalid.")
+    entry = opt_manifest["models"].get(open_clip_name)
+    if not isinstance(entry, dict):
+        raise RuntimeError(f"No optional Pure-ONNX manifest entry for '{open_clip_name}'.")
+
+    zip_name = str(entry.get("zip", "")).strip()
+    release_tag = str(opt_manifest.get("release_tag", "v1.0.0")).strip() or "v1.0.0"
+    if not zip_name:
+        raise RuntimeError(f"Optional ONNX manifest entry for '{open_clip_name}' is missing 'zip'.")
+
+    url = release_url or f"https://github.com/ADEL-MAHMOUD10/VIDSTD/releases/download/{release_tag}/{zip_name}"
+    target_weights = os.path.abspath(weights_dir or get_weights_root())
+    os.makedirs(target_weights, exist_ok=True)
+
+    size_mb = float(entry.get("zip_size_bytes", 0)) / 1e6
+    fd, tmp_zip = tempfile.mkstemp(prefix="vidstd_opt_onnx_", suffix=".zip", dir=target_weights)
+    os.close(fd)
+    try:
+        if not quiet:
+            label = f" (~{size_mb:.1f} MB)" if size_mb > 0 else ""
+            print(f"[*] Downloading verified Pure-ONNX '{open_clip_name}'{label} from {url}...")
+        req = urllib.request.Request(url, headers={"User-Agent": "vidstd-setup/1.0"})
+        with urllib.request.urlopen(req, timeout=timeout_sec) as resp, open(tmp_zip, "wb") as out_f:
+            total_dl = 0
+            while True:
+                chunk = resp.read(1024 * 1024)
+                if not chunk:
+                    break
+                total_dl += len(chunk)
+                if total_dl > MAX_OPTIONAL_ONNX_ARCHIVE_BYTES:
+                    raise RuntimeError(
+                        f"Downloaded optional ONNX archive exceeded safety ceiling ({MAX_OPTIONAL_ONNX_ARCHIVE_BYTES} bytes)."
+                    )
+                out_f.write(chunk)
+
+        bundle_manifest = {
+            "archive": zip_name,
+            "archive_sha256": entry.get("zip_sha256", ""),
+            "archive_size_bytes": entry.get("zip_size_bytes", 0),
+            "files": entry.get("files", {}),
+        }
+        return install_verified_onnx_bundle(
+            tmp_zip,
+            weights_dir=target_weights,
+            manifest=bundle_manifest,
+            quiet=quiet,
+            max_archive_bytes=MAX_OPTIONAL_ONNX_ARCHIVE_BYTES,
+            max_entry_bytes=MAX_OPTIONAL_ONNX_ENTRY_BYTES,
+            max_total_extracted_bytes=MAX_OPTIONAL_ONNX_TOTAL_EXTRACTED_BYTES,
+        )
     finally:
         if os.path.exists(tmp_zip):
             try:

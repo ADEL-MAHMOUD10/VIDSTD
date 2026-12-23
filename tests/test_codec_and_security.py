@@ -996,6 +996,7 @@ class TestSecurityReviewHardening:
             return real_import(name, *args, **kwargs)
 
         monkeypatch.setattr(builtins, "__import__", fake_import)
+        monkeypatch.setattr(cfg_mod, "load_optional_onnx_manifest", lambda: None)
 
         res = cfg_mod.download_model_weights("mobileclip2-b", quiet=True, auto_install_deps=True)
         assert res["status"] == "downloaded"
@@ -1473,6 +1474,103 @@ class TestSecurityReviewHardening:
         assert exe.exists()
         assert exe.read_bytes() == b"new-launcher"
         assert not (scripts_dir / "vidstd.exe.old").exists()
+
+    def test_optional_onnx_manifest_and_verified_download(self, monkeypatch, tmp_path):
+        import hashlib
+        import io
+        import urllib.request
+        import zipfile
+        from imgstd_project.core import config as cfg_mod
+
+        manifest = cfg_mod.load_optional_onnx_manifest()
+        assert manifest is not None
+        models = manifest.get("models", {})
+        expected_models = {"MobileCLIP2-S2", "MobileCLIP2-B", "MobileCLIP2-S3", "MobileCLIP2-S4", "MobileCLIP2-L-14"}
+        assert expected_models.issubset(set(models.keys()))
+        for name in expected_models:
+            entry = models[name]
+            assert len(entry["zip_sha256"]) == 64
+            assert float(entry["cosine_sim"]) >= 0.999
+            assert set(entry["files"].keys()) == {
+                f"{name}/visual_model.onnx",
+                f"{name}/prompt_bank_v1.npz",
+                f"{name}/visual_meta.json",
+            }
+            for fmeta in entry["files"].values():
+                assert len(fmeta["sha256"]) == 64
+                assert int(fmeta["size_bytes"]) > 0
+
+        # Build a tiny fake bundle for MobileCLIP2-S2 to test SHA-256 verification & tamper rejection
+        payloads = {
+            "MobileCLIP2-S2/visual_model.onnx": b"fake-onnx",
+            "MobileCLIP2-S2/prompt_bank_v1.npz": b"fake-npz",
+            "MobileCLIP2-S2/visual_meta.json": b'{"open_clip_name":"MobileCLIP2-S2"}',
+        }
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            for k, v in payloads.items():
+                zf.writestr(k, v)
+        zip_bytes = buf.getvalue()
+        fake_manifest = {
+            "release_tag": "v1.0.0",
+            "models": {
+                "MobileCLIP2-S2": {
+                    "zip": "MobileCLIP2-S2-onnx.zip",
+                    "zip_sha256": hashlib.sha256(zip_bytes).hexdigest(),
+                    "zip_size_bytes": len(zip_bytes),
+                    "files": {
+                        k: {"sha256": hashlib.sha256(v).hexdigest(), "size_bytes": len(v)}
+                        for k, v in payloads.items()
+                    },
+                }
+            },
+        }
+
+        class _FakeResp(io.BytesIO):
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+
+        monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=300: _FakeResp(zip_bytes))
+        w_dir = tmp_path / "weights"
+        res = cfg_mod.download_optional_onnx_model(
+            "MobileCLIP2-S2", weights_dir=str(w_dir), manifest=fake_manifest, quiet=True
+        )
+        assert res["verified"] is True
+        assert (w_dir / "MobileCLIP2-S2" / "visual_model.onnx").read_bytes() == b"fake-onnx"
+
+        # Tampered bytes must be rejected
+        monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=300: _FakeResp(zip_bytes + b"tamper"))
+        with pytest.raises(RuntimeError, match="SHA-256"):
+            cfg_mod.download_optional_onnx_model(
+                "MobileCLIP2-S2", weights_dir=str(tmp_path / "weights_bad"), manifest=fake_manifest, quiet=True
+            )
+
+        # download_model_weights must use Pure-ONNX optional download before importing open_clip/torch
+        monkeypatch.setattr(cfg_mod, "get_weights_root", lambda: str(tmp_path / "w_auto"))
+        monkeypatch.setattr(cfg_mod, "is_model_downloaded_locally", lambda _id: False)
+        monkeypatch.setattr(cfg_mod, "load_optional_onnx_manifest", lambda: fake_manifest)
+        monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=300: _FakeResp(zip_bytes))
+        dl_res = cfg_mod.download_model_weights("mobileclip2-s2", quiet=True, auto_install_deps=False)
+        assert dl_res["status"] == "downloaded_onnx"
+        assert dl_res["format"] == "onnx"
+
+        # One-off MobileCLIPSceneAnalyzer._ensure_loaded() must also trigger Pure-ONNX auto-download
+        from imgstd_project.core import scene_clip as sc_mod
+        called_opt = []
+        monkeypatch.setattr(cfg_mod, "download_optional_onnx_model", lambda name, **kw: called_opt.append(name) or {"verified": True})
+        monkeypatch.setattr(sc_mod, "_ensure_torch_imported", lambda: False)
+        monkeypatch.setenv("IMGSTD_DISABLE_AUTO_DOWNLOAD", "1")
+        analyzer_off = sc_mod.MobileCLIPSceneAnalyzer("mobileclip2-s2", weights_dir=str(tmp_path / "empty_off"))
+        assert analyzer_off._ensure_loaded() is False
+        assert called_opt == []
+
+        monkeypatch.delenv("IMGSTD_DISABLE_AUTO_DOWNLOAD", raising=False)
+        analyzer_on = sc_mod.MobileCLIPSceneAnalyzer("mobileclip2-s2", weights_dir=str(tmp_path / "empty_on"))
+        analyzer_on._load_prompt_bank_only = lambda _p: False
+        analyzer_on._ensure_loaded()
+        assert called_opt == ["MobileCLIP2-S2"]
 
     def test_stt_panns_guided_speech_windows_prevent_gap_collapse(self, monkeypatch, tmp_path):
         import sys

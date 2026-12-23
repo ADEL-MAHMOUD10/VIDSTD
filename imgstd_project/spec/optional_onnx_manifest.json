@@ -1,0 +1,106 @@
+{
+  "schema": "imgstd-optional-onnx-manifest-v1",
+  "release_tag": "v1.0.0",
+  "models": {
+    "MobileCLIP2-S2": {
+      "zip": "MobileCLIP2-S2-onnx.zip",
+      "zip_sha256": "71b7237516699d19750718d3054d38b93858f1f493a83fe82727a8393d7e3ae6",
+      "zip_size_bytes": 133460719,
+      "cosine_sim": 1.0,
+      "files": {
+        "MobileCLIP2-S2/visual_model.onnx": {
+          "sha256": "8902d5f41969e26534c0daa8d7ff5c22d527a99470b14f8032732a61976767b8",
+          "size_bytes": 143597430
+        },
+        "MobileCLIP2-S2/prompt_bank_v1.npz": {
+          "sha256": "ec458fd33eea95a078b31251079f8b133af5e0f35c154190e25b196f3b87cef8",
+          "size_bytes": 174605
+        },
+        "MobileCLIP2-S2/visual_meta.json": {
+          "sha256": "e363b97036f563e61d21b6f407449371489a4d36da642c23783d0d8459602860",
+          "size_bytes": 116
+        }
+      }
+    },
+    "MobileCLIP2-B": {
+      "zip": "MobileCLIP2-B-onnx.zip",
+      "zip_sha256": "4fdd2eeb7a66d05ac8335681075539049f052cc4d18d4a9ee07fbd52abab8a8d",
+      "zip_size_bytes": 320740632,
+      "cosine_sim": 1.0,
+      "files": {
+        "MobileCLIP2-B/visual_model.onnx": {
+          "sha256": "202fd860eed5d96e6786fe6a3ee244eb37dded60d0e6704bca74905111ceee45",
+          "size_bytes": 345511261
+        },
+        "MobileCLIP2-B/prompt_bank_v1.npz": {
+          "sha256": "6e9e03d50a39db2c9c3bc4d8fee68979ca6301092176ba9b42cc7919dc850e28",
+          "size_bytes": 174697
+        },
+        "MobileCLIP2-B/visual_meta.json": {
+          "sha256": "95b908817759409d8d2edbb164b3b6dc68864556a82897ffb3c84e1d4d137b5b",
+          "size_bytes": 115
+        }
+      }
+    },
+    "MobileCLIP2-S3": {
+      "zip": "MobileCLIP2-S3-onnx.zip",
+      "zip_sha256": "c3e372fedaa0960db4a2c37f55d3929b424e9d2dd786d2b86db8bc9ac3babbda",
+      "zip_size_bytes": 465946350,
+      "cosine_sim": 1.0,
+      "files": {
+        "MobileCLIP2-S3/visual_model.onnx": {
+          "sha256": "53e9fa13716b8f7656309f7f6d069611cc5fd970157744e23c66e6d48f5a33ae",
+          "size_bytes": 501233553
+        },
+        "MobileCLIP2-S3/prompt_bank_v1.npz": {
+          "sha256": "f465e918c701998c3a09a96dee27e944457e873d07595638b56247a4a7b5521d",
+          "size_bytes": 261462
+        },
+        "MobileCLIP2-S3/visual_meta.json": {
+          "sha256": "b395a30de47d736e067e94eb8ba798297564613eb8704f8f88d80d7b5dca948a",
+          "size_bytes": 157
+        }
+      }
+    },
+    "MobileCLIP2-S4": {
+      "zip": "MobileCLIP2-S4-onnx.zip",
+      "zip_sha256": "32a2e09ffd91feb0a666fb7d4bfba0196a3215a7110bf488b181970cd72654b1",
+      "zip_size_bytes": 1196222380,
+      "cosine_sim": 1.0,
+      "files": {
+        "MobileCLIP2-S4/visual_model.onnx": {
+          "sha256": "094da80b719a1ea58c7d082b48d2ef761dc45d2d94794b0fa85522b683161701",
+          "size_bytes": 1287407461
+        },
+        "MobileCLIP2-S4/prompt_bank_v1.npz": {
+          "sha256": "f68d2a9aec55a4dd83ea4c05e0b8f47586dec1e7f2e6470e44fe64ae19d14835",
+          "size_bytes": 261503
+        },
+        "MobileCLIP2-S4/visual_meta.json": {
+          "sha256": "f22a465fbade66481c24ecf2cc1163f8d6b624a99edc48d825994a311b445f09",
+          "size_bytes": 157
+        }
+      }
+    },
+    "MobileCLIP2-L-14": {
+      "zip": "MobileCLIP2-L-14-onnx.zip",
+      "zip_sha256": "95805bb5bf49f15c33e80691fd97cb780c8bb7cc8fa1f80f402ce134fa38d74a",
+      "zip_size_bytes": 1128124929,
+      "cosine_sim": 1.0,
+      "files": {
+        "MobileCLIP2-L-14/visual_model.onnx": {
+          "sha256": "a35d0f7220bc7b5209e2b9a6bab51296f749cb8003b9870a0d57f21699d547bb",
+          "size_bytes": 1216091513
+        },
+        "MobileCLIP2-L-14/prompt_bank_v1.npz": {
+          "sha256": "08c901cb512ae41924121301ba25ce7eafea5ccc2dd85d04b8b83a5c40d0eda0",
+          "size_bytes": 261567
+        },
+        "MobileCLIP2-L-14/visual_meta.json": {
+          "sha256": "b8a95b1c8189531a6a610d17ff584d2c9735858057c2b40e8cab4baab240941c",
+          "size_bytes": 159
+        }
+      }
+    }
+  }
+}
