@@ -2508,3 +2508,139 @@ class TestSecurityReviewHardening:
         monkeypatch.setattr(cv2, "imwrite", lambda *_a, **_kw: False)
         with pytest.raises(OSError, match="Failed to write decoded image"):
             dec_mod.decode_imgstd(code, output_image_path=str(tmp_path / "fail.png"))
+
+    def test_randomized_protocol_fuzzing(self):
+        import zstandard as zstd
+        from imgstd_project.core import fast_b85
+        from imgstd_project.core import decoder as dec_mod
+        from imgstd_project.core import video_codec as vc_mod
+        from imgstd_project.core.video_delta import decode_delta_frame
+
+        rng = np.random.default_rng(2026)
+        allowed_exc = (ValueError, IndexError, KeyError, UnicodeDecodeError, dec_mod.IntegrityError, zstd.ZstdError)
+
+        # 1. Fuzz Base85 decoder with 80 random ASCII/byte strings (including >=64 length)
+        for _ in range(80):
+            ln = int(rng.integers(1, 140))
+            raw_chars = "".join(chr(int(c)) for c in rng.integers(32, 127, size=ln))
+            try:
+                out = fast_b85._b85decode_py(raw_chars)
+                assert isinstance(out, bytes)
+            except allowed_exc:
+                pass
+
+        # 2. Fuzz IMGSTD decoder & VIDSTD inspector/decoder with mutated headers & payloads
+        valid_img = np.full((16, 16, 3), 90, dtype=np.uint8)
+        base_imgstd, _ = encode_image(valid_img)
+        for _ in range(30):
+            cut = int(rng.integers(1, len(base_imgstd)))
+            mutated = base_imgstd[:cut] + "X" * int(rng.integers(0, 12))
+            try:
+                dec_mod.decode_imgstd(mutated)
+            except allowed_exc:
+                pass
+
+        for bad_vid in [
+            "VIDSTD::V01\n[VID_HDR]\nW:-1|H:10|C:3|FPS:24\n[/VID_HDR]\n",
+            "VIDSTD::V01\n[VID_HDR]\nW:99999|H:99999|C:3|FPS:24|TIMELINE_OFFSET:0|TIMELINE_LEN:999999999\n[/VID_HDR]\n",
+            "VIDSTD::V01\n[VID_HDR]\nW:16|H:16|C:3|FPS:nan|TIMELINE_OFFSET:0|TIMELINE_LEN:10\n[/VID_HDR]\n",
+            "VIDSTD::V01\n[VID_HDR]\nW:16|H:16|C:3|FPS:24|TIMELINE_OFFSET:5|TIMELINE_LEN:50|GOP_TABLE_OFFSET:10|GOP_TABLE_LEN:50\n[/VID_HDR]\n",
+        ]:
+            with pytest.raises(allowed_exc):
+                vc_mod.inspect_vidstd(bad_vid)
+
+        # 3. Fuzz decode_delta_frame with corrupted headers & compressed blobs
+        for _ in range(25):
+            garbage = rng.integers(0, 256, size=int(rng.integers(1, 64)), dtype=np.uint8).tobytes()
+            b85_g = fast_b85.b85encode(garbage)
+            fuzz_delta = (
+                f"VIDSTD_DELTA\nH:{int(rng.integers(-5, 64))}\nW:{int(rng.integers(-5, 64))}\n"
+                f"C:{int(rng.integers(0, 6))}\nBY:{int(rng.integers(-2, 10))}\nBX:{int(rng.integers(-2, 10))}\n"
+                f"CHANGED:{int(rng.integers(-1, 20))}\nDATA:{b85_g}"
+            )
+            with pytest.raises(allowed_exc):
+                decode_delta_frame(fuzz_delta, valid_img)
+
+    def test_mcp_symlink_escape_and_descriptor_read(self, monkeypatch, tmp_path):
+        from imgstd_project.server import mcp_server as mcp_mod
+
+        sandbox = tmp_path / "sandbox"
+        outside = tmp_path / "outside"
+        sandbox.mkdir()
+        outside.mkdir()
+        monkeypatch.setenv("IMGSTD_SANDBOX_ROOT", str(sandbox))
+
+        secret = outside / "secret.imgstd"
+        secret.write_text("IMGSTD::V04\nSECRET", encoding="utf-8")
+
+        # 1. Valid file inside sandbox reads cleanly via descriptor-based _load_stream_or_path
+        ok_file = sandbox / "ok.imgstd"
+        ok_file.write_text("IMGSTD::V04\nOK_CONTENT", encoding="utf-8")
+        assert mcp_mod._load_stream_or_path("ok.imgstd") == "IMGSTD::V04\nOK_CONTENT"
+
+        # 2. Traversal outside sandbox is blocked
+        with pytest.raises(PermissionError):
+            mcp_mod._load_stream_or_path("../outside/secret.imgstd")
+
+        # 3. Symlink inside sandbox pointing outside is blocked (where OS permits creating symlinks)
+        link_path = sandbox / "escape_link.imgstd"
+        try:
+            os.symlink(str(secret), str(link_path))
+        except OSError:
+            link_path = None
+        if link_path is not None:
+            with pytest.raises(PermissionError):
+                mcp_mod._load_stream_or_path("escape_link.imgstd")
+
+    def test_unicode_arabic_ocr_and_audio_video_sync(self):
+        from imgstd_project.core.ocr import TextDescriptor
+        from imgstd_project.core.video_tracker import TemporalObjectTracker
+        from imgstd_project.core.audio_panns import aggregate_audio_for_scenes
+        from imgstd_project.core.video_codec import VideoInspector
+
+        # 1. Arabic + pipe/quote Unicode OCR survives IMGSTD -> VIDSTD timeline roundtrip losslessly
+        arabic_str = 'مرحباً بكم في VIDSTD | اختبار "2026"'
+        tracker = TemporalObjectTracker(fps=24.0)
+        tracker.start_new_scene(0, context="Arabic signage test")
+        tracker.register_keyframe(
+            frame_idx=0,
+            regions=[],
+            texts=[TextDescriptor(text_id="001", confidence=0.95, bbox=(10, 20, 200, 40), text=arabic_str)],
+            scene_summary="Arabic signage test",
+            frame_width=640,
+        )
+        tracker.start_new_scene(120, context="Second scene")
+        tracker.finalize(288)
+
+        # 2. Audio/Video synchronization aligns distinct spans strictly to their matching scenes
+        pre_audio = {
+            "has_audio": True,
+            "duration_sec": 12.0,
+            "decoded_windows": [
+                {"start_sec": 0.0, "end_sec": 4.0, "is_silent": False, "groups": {"speech": 0.9}, "tags": [("Speech", 0.90)]},
+                {"start_sec": 6.0, "end_sec": 10.0, "is_silent": False, "groups": {"hazard": 0.85}, "tags": [("Explosion", 0.85)]},
+            ],
+        }
+        agg = aggregate_audio_for_scenes(pre_audio, tracker.scenes, fps=24.0)
+        assert agg["has_audio"] is True
+        sc1_tags = [t for t, _ in agg["scene_audio"][1]["tags"]]
+        sc2_tags = [t for t, _ in agg["scene_audio"][2]["tags"]]
+        assert "Speech" in sc1_tags and "Explosion" not in sc1_tags
+        assert "Explosion" in sc2_tags and "Speech" not in sc2_tags
+
+        tl = tracker.compile_timeline_index()
+        assert "مرحباً بكم في VIDSTD" in tl
+        # Verify unescape restores exact original Arabic string with pipe & quotes
+        for line in tl.splitlines():
+            if line.startswith("TXT_TRK:"):
+                parts = VideoInspector._split_unescaped_pipes(line)
+                str_part = next(p for p in parts if p.startswith("STR:"))
+                assert VideoInspector._unescape_quoted(str_part[4:]) == arabic_str
+
+    def test_installer_scripts_pin_release_tag(self):
+        root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+        sh_src = open(os.path.join(root, "scripts", "install.sh"), encoding="utf-8").read()
+        ps_src = open(os.path.join(root, "scripts", "install.ps1"), encoding="utf-8").read()
+        assert "VIDSTD_VERSION" in sh_src and "refs/tags/" in sh_src
+        assert "VIDSTD_VERSION" in ps_src and "refs/tags/" in ps_src
+        assert "v1.2.0" in sh_src and "v1.2.0" in ps_src

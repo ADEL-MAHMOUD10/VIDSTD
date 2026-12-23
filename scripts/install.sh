@@ -1,14 +1,23 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ARCHIVE_URL="${VIDSTD_ARCHIVE_URL:-https://github.com/ADEL-MAHMOUD10/VIDSTD/archive/refs/heads/main.zip}"
+VIDSTD_VERSION="${VIDSTD_VERSION:-v1.2.0}"
+if [[ -n "${VIDSTD_ARCHIVE_URL:-}" ]]; then
+  ARCHIVE_URL="${VIDSTD_ARCHIVE_URL}"
+elif [[ "${VIDSTD_VERSION}" == "main" ]]; then
+  ARCHIVE_URL="https://github.com/ADEL-MAHMOUD10/VIDSTD/archive/refs/heads/main.zip"
+elif [[ "${VIDSTD_VERSION}" =~ ^[0-9a-fA-F]{7,40}$ ]]; then
+  ARCHIVE_URL="https://github.com/ADEL-MAHMOUD10/VIDSTD/archive/${VIDSTD_VERSION}.zip"
+else
+  ARCHIVE_URL="https://github.com/ADEL-MAHMOUD10/VIDSTD/archive/refs/tags/${VIDSTD_VERSION}.zip"
+fi
 EXTRAS="${1:-}"
 PKG_SPEC="${ARCHIVE_URL}"
 if [[ "${EXTRAS}" == "--full" ]]; then
   PKG_SPEC="imgstd[full] @ ${ARCHIVE_URL}"
 fi
 
-echo "[*] Installing IMGSTD / VIDSTD..."
+echo "[*] Installing IMGSTD / VIDSTD (${VIDSTD_VERSION})..."
 if ! command -v uv >/dev/null 2>&1; then
   echo "[*] 'uv' not found — installing uv (handles Python & isolated CLI automatically)..."
   curl -LsSf https://astral.sh/uv/install.sh | sh

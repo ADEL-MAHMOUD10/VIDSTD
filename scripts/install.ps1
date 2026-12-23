@@ -1,14 +1,19 @@
 $ErrorActionPreference = "Stop"
 
+$VidstdVersion = if ($env:VIDSTD_VERSION) { $env:VIDSTD_VERSION.Trim() } else { "v1.2.0" }
 $ArchiveUrl = if ($env:VIDSTD_ARCHIVE_URL) {
     $env:VIDSTD_ARCHIVE_URL
-} else {
+} elseif ($VidstdVersion -eq "main") {
     "https://github.com/ADEL-MAHMOUD10/VIDSTD/archive/refs/heads/main.zip"
+} elseif ($VidstdVersion -match "^[0-9a-fA-F]{7,40}$") {
+    "https://github.com/ADEL-MAHMOUD10/VIDSTD/archive/$VidstdVersion.zip"
+} else {
+    "https://github.com/ADEL-MAHMOUD10/VIDSTD/archive/refs/tags/$VidstdVersion.zip"
 }
 $InstallFull = ($env:VIDSTD_FULL -eq "1" -or $env:VIDSTD_FULL -eq "true")
 $PkgSpec = if ($InstallFull) { "imgstd[full] @ $ArchiveUrl" } else { $ArchiveUrl }
 
-Write-Host "[*] Installing IMGSTD / VIDSTD..." -ForegroundColor Cyan
+Write-Host "[*] Installing IMGSTD / VIDSTD ($VidstdVersion)..." -ForegroundColor Cyan
 
 if (-not (Get-Command uv -ErrorAction SilentlyContinue)) {
     Write-Host "[*] 'uv' not found - installing uv (handles Python and isolated CLI automatically)..." -ForegroundColor Cyan
