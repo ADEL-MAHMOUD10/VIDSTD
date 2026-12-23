@@ -189,6 +189,8 @@ class VideoEncoder:
         t_audio_ms = 0.0
         t_smolvlm2_ms = 0.0
         t_transcript_ms = 0.0
+        t_transcript_wait_ms = 0.0
+        t_transcript_parallel = False
         t_decode_ms = 0.0
         t_kf_fetch_ms = 0.0
         t_vision_ms = 0.0
@@ -232,6 +234,45 @@ class VideoEncoder:
             and os.path.exists(video_input)
         ):
             keyframe_fetcher = KeyframeFetcher(video_input, fps=fps, orig_w=w, orig_h=h)
+
+        # Launch subtitle / STT extraction in a background worker thread once `pre_audio` is ready
+        # so it overlaps completely with video Decode / Vision / SmolVLM2 (safe across all devices).
+        stt_executor = None
+        stt_future = None
+        want_transcript = bool(
+            isinstance(video_input, str)
+            and os.path.exists(video_input)
+            and (self.extract_subtitles or self.enable_stt)
+        )
+        if want_transcript:
+            no_par = os.environ.get("IMGSTD_NO_PARALLEL", "").strip().lower() in ("1", "true", "yes")
+            par_stt_env = os.environ.get("IMGSTD_PARALLEL_STT", "").strip().lower()
+            allow_par_stt = (not no_par) and (par_stt_env not in ("0", "false", "no"))
+            cpu_cores = os.cpu_count() or 2
+            stt_pkg_ready = True
+            if self.enable_stt:
+                import importlib.util
+                stt_pkg_ready = importlib.util.find_spec("faster_whisper") is not None
+            if allow_par_stt and cpu_cores >= 4 and stt_pkg_ready:
+                from concurrent.futures import ThreadPoolExecutor
+
+                def _run_transcript_bg():
+                    from .transcript import extract_video_transcript
+                    _tb0 = time.perf_counter()
+                    res = extract_video_transcript(
+                        video_input,
+                        enable_stt=self.enable_stt,
+                        stt_model=self.stt_model,
+                        stt_lang=self.stt_lang,
+                        allow_subtitles=self.extract_subtitles,
+                        pre_audio=pre_audio,
+                        auto_install_deps=False,
+                    )
+                    return res, (time.perf_counter() - _tb0) * 1000.0
+
+                stt_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vidstd-stt")
+                stt_future = stt_executor.submit(_run_transcript_bg)
+                t_transcript_parallel = True
 
         tmp_gop_path: Optional[str] = f"{output_path}.gop.tmp" if (output_path and not self.semantic_only) else None
         tmp_gop_file = open(tmp_gop_path, "wb") if tmp_gop_path else None
@@ -600,20 +641,35 @@ class VideoEncoder:
 
             transcript_segments_count = 0
             transcript_source = "disabled"
-            if isinstance(video_input, str) and os.path.exists(video_input) and (self.extract_subtitles or self.enable_stt):
+            if want_transcript:
                 try:
-                    from .transcript import extract_video_transcript
-                    _tt0 = time.perf_counter()
-                    trn_res = extract_video_transcript(
-                        video_input,
-                        enable_stt=self.enable_stt,
-                        stt_model=self.stt_model,
-                        stt_lang=self.stt_lang,
-                        allow_subtitles=self.extract_subtitles,
-                        pre_audio=pre_audio,
-                        auto_install_deps=self.auto_install_stt,
-                    )
-                    t_transcript_ms += (time.perf_counter() - _tt0) * 1000.0
+                    trn_res = None
+                    if stt_future is not None:
+                        _tw0 = time.perf_counter()
+                        try:
+                            trn_res, bg_ms = stt_future.result()
+                            t_transcript_wait_ms = (time.perf_counter() - _tw0) * 1000.0
+                            t_transcript_ms = bg_ms
+                        except Exception as bg_exc:
+                            # Safe fallback for low-VRAM / constrained devices: retry sequentially now that Vision/VLM finished.
+                            logger.warning("Background transcript/STT failed (%s); retrying sequentially.", bg_exc)
+                            t_transcript_parallel = False
+                            trn_res = None
+                    if trn_res is None:
+                        from .transcript import extract_video_transcript
+                        _tt0 = time.perf_counter()
+                        trn_res = extract_video_transcript(
+                            video_input,
+                            enable_stt=self.enable_stt,
+                            stt_model=self.stt_model,
+                            stt_lang=self.stt_lang,
+                            allow_subtitles=self.extract_subtitles,
+                            pre_audio=pre_audio,
+                            auto_install_deps=self.auto_install_stt,
+                        )
+                        _dt_seq = (time.perf_counter() - _tt0) * 1000.0
+                        t_transcript_ms += _dt_seq
+                        t_transcript_wait_ms = _dt_seq
                     transcript_source = str(trn_res.get("source", "disabled"))
                     if trn_res.get("has_transcript") and trn_res.get("segments"):
                         tracker.set_transcript_segments(trn_res["segments"])
@@ -751,6 +807,11 @@ class VideoEncoder:
                 full_vidstd_stream = "".join(parts)
                 output_size_bytes = len(full_vidstd_stream.encode("utf-8"))
         finally:
+            if stt_executor is not None:
+                try:
+                    stt_executor.shutdown(wait=False, cancel_futures=True)
+                except Exception:
+                    pass
             if keyframe_fetcher is not None:
                 try:
                     keyframe_fetcher.close()
@@ -768,7 +829,7 @@ class VideoEncoder:
                     logger.warning("Failed to remove temporary GOP file '%s' (%s).", tmp_gop_path, exc)
 
         t_elapsed = (time.perf_counter() - t_start) * 1000.0
-        t_decode_vision_ms = max(0.0, t_elapsed - t_audio_ms - t_smolvlm2_ms - t_transcript_ms)
+        t_decode_vision_ms = max(0.0, t_elapsed - t_audio_ms - t_smolvlm2_ms - t_transcript_wait_ms)
 
         from .config import get_ort_execution_summary
         exec_info = get_ort_execution_summary()
@@ -793,6 +854,8 @@ class VideoEncoder:
                 "audio_panns_ms": round(t_audio_ms, 1),
                 "smolvlm2_ms": round(t_smolvlm2_ms, 1),
                 "transcript_stt_ms": round(t_transcript_ms, 1),
+                "transcript_stt_wait_ms": round(t_transcript_wait_ms, 1),
+                "transcript_parallel": bool(t_transcript_parallel),
             },
             "stream_sha256": stream_sha,
             "output_size_bytes": output_size_bytes,

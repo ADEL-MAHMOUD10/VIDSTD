@@ -257,7 +257,13 @@ def cmd_vid_encode(args):
         if tb.get("smolvlm2_ms", 0.0) > 0:
             parts.append(f"SmolVLM2={tb['smolvlm2_ms'] / 1000.0:.2f}s")
         if tb.get("transcript_stt_ms", 0.0) > 0:
-            parts.append(f"Transcript/STT={tb['transcript_stt_ms'] / 1000.0:.2f}s")
+            if tb.get("transcript_parallel"):
+                parts.append(
+                    f"Transcript/STT={tb['transcript_stt_ms'] / 1000.0:.2f}s "
+                    f"(wait {tb.get('transcript_stt_wait_ms', 0.0) / 1000.0:.2f}s, parallel)"
+                )
+            else:
+                parts.append(f"Transcript/STT={tb['transcript_stt_ms'] / 1000.0:.2f}s")
         print(f"    - Timing Breakdown:  {' | '.join(parts)}")
 
 

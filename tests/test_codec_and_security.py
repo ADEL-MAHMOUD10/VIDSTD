@@ -2114,3 +2114,83 @@ class TestSecurityReviewHardening:
             assert full_kf.shape == (720, 1280, 3)
         finally:
             fetcher.close()
+
+        # 6. Early-exit prefetch queue cancellation + synchronous IMGSTD_NO_PARALLEL=1 parity
+        stream_early = mio_mod.FastMediaReader.stream_video(
+            str(hd_vid), target_fps=2.0, max_frames=1, extract_audio=False, adaptive_sampling=True, proxy_max_dim=640
+        )
+        early_items = list(stream_early["generator"]())
+        assert len(early_items) == 1 and early_items[0][1].shape == (360, 640, 3)
+
+        monkeypatch.setenv("IMGSTD_NO_PARALLEL", "1")
+        stream_sync = mio_mod.FastMediaReader.stream_video(
+            str(hd_vid), target_fps=2.0, extract_audio=False, adaptive_sampling=True, proxy_max_dim=640
+        )
+        sync_items = list(stream_sync["generator"]())
+        assert [x[0] for x in sync_items] == [x[0] for x in yielded]
+
+    def test_parallel_stt_low_vram_sequential_retry_fallback(self, monkeypatch, tmp_path):
+        import numpy as np
+        from imgstd_project.core import video_codec as vc_mod
+        from imgstd_project.core import transcript as trn_mod
+
+        fake_mp4 = tmp_path / "retry_test.mp4"
+        fake_mp4.write_bytes(b"stub")
+
+        frames = [
+            np.full((64, 64, 3), 20, dtype=np.uint8),
+            np.full((64, 64, 3), 25, dtype=np.uint8),
+        ]
+        monkeypatch.setattr(
+            vc_mod.FastMediaReader,
+            "stream_video",
+            staticmethod(
+                lambda *a, **kw: {
+                    "frames": frames,
+                    "fps": 24.0,
+                    "estimated_frames": 2,
+                    "width": 64,
+                    "height": 64,
+                    "channels": 3,
+                    "has_audio": False,
+                    "backend": "in_memory",
+                }
+            ),
+        )
+        monkeypatch.delenv("IMGSTD_NO_PARALLEL", raising=False)
+        monkeypatch.delenv("IMGSTD_PARALLEL_STT", raising=False)
+        monkeypatch.setattr(os, "cpu_count", lambda: 8)
+
+        calls = {"n": 0}
+
+        def _flaky_transcript(*args, **kwargs):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise RuntimeError("Simulated transient low-VRAM CUDA OOM in background STT")
+            return {
+                "has_transcript": True,
+                "source": "subtitles:srt",
+                "segments": [
+                    {
+                        "transcript_id": "TRN:001",
+                        "start_time_sec": 0.0,
+                        "end_time_sec": 1.0,
+                        "lang": "en",
+                        "source": "subtitles:srt",
+                        "text": "Recovered safely",
+                    }
+                ],
+            }
+
+        monkeypatch.setattr(trn_mod, "extract_video_transcript", _flaky_transcript)
+        code, metrics = vc_mod.encode_video_to_vidstd(
+            str(fake_mp4),
+            semantic_only=True,
+            enable_audio=False,
+            extract_subtitles=True,
+            enable_stt=False,
+        )
+        assert calls["n"] == 2
+        assert metrics["transcript_segments_count"] == 1
+        assert "Recovered safely" in code
+        assert metrics["timing_breakdown_ms"]["transcript_parallel"] is False

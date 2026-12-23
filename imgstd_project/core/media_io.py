@@ -6,9 +6,11 @@ and Lossless Audio Stream Extraction & Remuxing strictly via `ffmpeg` (zero PyAV
 
 import os
 import sys
+import queue
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 from typing import List, Dict, Any, Tuple, Optional, Union
 import numpy as np
@@ -582,73 +584,185 @@ class FastMediaReader:
             cv2_fallback = _make_cv2_generator(proxy_w, proxy_h, is_proxy) if opened else None
 
             def ffmpeg_hw_generator():
+                use_nv12 = (
+                    (proxy_w % 2 == 0)
+                    and (proxy_h % 2 == 0)
+                    and hasattr(cv2, "COLOR_YUV2RGB_NV12")
+                )
+                pix_fmt = "nv12" if use_nv12 else "rgb24"
                 cmd = [ffmpeg_exe, "-nostdin", "-v", "error"]
                 cmd.extend(strategy["input_args"])
                 cmd.extend(["-i", video_path])
                 if strategy.get("vf"):
                     cmd.extend(["-vf", strategy["vf"]])
-                cmd.extend(["-vsync", "0", "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"])
+                cmd.extend(["-vsync", "0", "-f", "rawvideo", "-pix_fmt", pix_fmt, "pipe:1"])
 
-                frame_bytes = proxy_w * proxy_h * 3
+                frame_bytes = (proxy_w * proxy_h * 3) // 2 if use_nv12 else (proxy_w * proxy_h * 3)
                 buf_sz = max(frame_bytes * 4, 2 * 1024 * 1024)
                 proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=buf_sz)
-                frame_pos = 0
-                yielded = 0
                 max_static_gap = max(sample_step * 2, int(round(fps * 2.0)))
-                last_tick_idx = -sample_step
-                last_emit_idx = -1
-                last_emit_thumb: Optional[np.ndarray] = None
-                try:
-                    while proc.stdout is not None:
-                        buf = proc.stdout.read(frame_bytes)
-                        if len(buf) < frame_bytes:
-                            break
-                        raw_idx = frame_pos * probe_step
-                        frame_pos += 1
 
-                        rgb = np.frombuffer(buf, dtype=np.uint8).reshape((proxy_h, proxy_w, 3)).copy()
-                        is_tick = (raw_idx == 0) or ((raw_idx - last_tick_idx) >= sample_step)
-                        if is_tick:
-                            last_tick_idx = raw_idx
+                def _decode_raw_to_kept(raw_buf: bytes, raw_idx: int, state: Dict[str, Any]) -> Optional[np.ndarray]:
+                    is_tick = (raw_idx == 0) or ((raw_idx - state["last_tick_idx"]) >= sample_step)
+                    if is_tick:
+                        state["last_tick_idx"] = raw_idx
 
-                        if use_adaptive and raw_idx != 0 and last_emit_thumb is not None:
-                            gray_thumb = cv2.resize(rgb, (64, 36), interpolation=cv2.INTER_NEAREST)
+                    if use_nv12:
+                        nv12 = np.frombuffer(raw_buf, dtype=np.uint8).reshape((proxy_h * 3 // 2, proxy_w))
+                        if use_adaptive:
+                            # Y luma plane is already grayscale — zero NV12->RGB conversion on skipped frames!
+                            gray_thumb = cv2.resize(nv12[:proxy_h, :], (64, 36), interpolation=cv2.INTER_NEAREST)
+                            last_th = state["last_emit_thumb"]
+                            if raw_idx != 0 and last_th is not None:
+                                diff = float(np.mean(np.abs(gray_thumb.astype(np.int16) - last_th.astype(np.int16))))
+                                if is_tick:
+                                    if diff < 1.5 and (raw_idx - state["last_emit_idx"]) < max_static_gap:
+                                        return None
+                                else:
+                                    if diff < 28.0:
+                                        return None
+                            state["last_emit_thumb"] = gray_thumb
+                        rgb = cv2.cvtColor(nv12, cv2.COLOR_YUV2RGB_NV12)
+                    else:
+                        rgb_view = np.frombuffer(raw_buf, dtype=np.uint8).reshape((proxy_h, proxy_w, 3))
+                        if use_adaptive:
+                            gray_thumb = cv2.resize(rgb_view, (64, 36), interpolation=cv2.INTER_NEAREST)
                             if gray_thumb.ndim == 3:
                                 gray_thumb = cv2.cvtColor(gray_thumb, cv2.COLOR_RGB2GRAY)
-                            diff = float(np.mean(np.abs(gray_thumb.astype(np.int16) - last_emit_thumb.astype(np.int16))))
-                            if is_tick:
-                                if diff < 1.5 and (raw_idx - last_emit_idx) < max_static_gap:
-                                    continue
-                            else:
-                                if diff < 28.0:
-                                    continue
-                            last_emit_thumb = gray_thumb
-                        elif use_adaptive:
-                            gray_thumb = cv2.resize(rgb, (64, 36), interpolation=cv2.INTER_NEAREST)
-                            if gray_thumb.ndim == 3:
-                                gray_thumb = cv2.cvtColor(gray_thumb, cv2.COLOR_RGB2GRAY)
-                            last_emit_thumb = gray_thumb
+                            last_th = state["last_emit_thumb"]
+                            if raw_idx != 0 and last_th is not None:
+                                diff = float(np.mean(np.abs(gray_thumb.astype(np.int16) - last_th.astype(np.int16))))
+                                if is_tick:
+                                    if diff < 1.5 and (raw_idx - state["last_emit_idx"]) < max_static_gap:
+                                        return None
+                                else:
+                                    if diff < 28.0:
+                                        return None
+                            state["last_emit_thumb"] = gray_thumb
+                        rgb = rgb_view.copy()
 
-                        last_emit_idx = raw_idx
-                        yield raw_idx, rgb, (raw_idx == 0)
-                        yielded += 1
-                        if max_frames and yielded >= max_frames:
-                            break
-                finally:
-                    if proc.stdout:
-                        try:
-                            proc.stdout.close()
-                        except Exception:
-                            pass
-                    if proc.poll() is None:
-                        try:
-                            proc.terminate()
-                            proc.wait(timeout=5)
-                        except Exception:
+                    state["last_emit_idx"] = raw_idx
+                    return rgb
+
+                use_prefetch = os.environ.get("IMGSTD_NO_PARALLEL", "").strip().lower() not in ("1", "true", "yes")
+                yielded = 0
+
+                if not use_prefetch:
+                    state: Dict[str, Any] = {
+                        "last_tick_idx": -sample_step,
+                        "last_emit_idx": -1,
+                        "last_emit_thumb": None,
+                    }
+                    frame_pos = 0
+                    try:
+                        while proc.stdout is not None:
+                            buf = proc.stdout.read(frame_bytes)
+                            if len(buf) < frame_bytes:
+                                break
+                            raw_idx = frame_pos * probe_step
+                            frame_pos += 1
+                            rgb = _decode_raw_to_kept(buf, raw_idx, state)
+                            if rgb is None:
+                                continue
+                            yield raw_idx, rgb, (raw_idx == 0)
+                            yielded += 1
+                            if max_frames and yielded >= max_frames:
+                                break
+                    finally:
+                        if proc.stdout:
                             try:
-                                proc.kill()
+                                proc.stdout.close()
                             except Exception:
                                 pass
+                        if proc.poll() is None:
+                            try:
+                                proc.terminate()
+                                proc.wait(timeout=5)
+                            except Exception:
+                                try:
+                                    proc.kill()
+                                except Exception:
+                                    pass
+                else:
+                    # Bounded RAM prefetch queue (~24 MB cap): keeps ffmpeg decoding in parallel
+                    # while Python runs Vision(I) / SmolVLM2 on keyframes & scenes without stalling on OS pipes.
+                    max_queue_bytes = 24 * 1024 * 1024
+                    est_rgb_bytes = max(1, proxy_w * proxy_h * 3)
+                    prefetch_slots = max(4, min(32, max_queue_bytes // est_rgb_bytes))
+                    frame_q: "queue.Queue[Optional[Tuple[int, np.ndarray]]]" = queue.Queue(maxsize=prefetch_slots)
+                    stop_ev = threading.Event()
+
+                    def _reader_worker():
+                        state: Dict[str, Any] = {
+                            "last_tick_idx": -sample_step,
+                            "last_emit_idx": -1,
+                            "last_emit_thumb": None,
+                        }
+                        frame_pos = 0
+                        try:
+                            while not stop_ev.is_set() and proc.stdout is not None:
+                                buf = proc.stdout.read(frame_bytes)
+                                if len(buf) < frame_bytes:
+                                    break
+                                raw_idx = frame_pos * probe_step
+                                frame_pos += 1
+                                rgb = _decode_raw_to_kept(buf, raw_idx, state)
+                                if rgb is None:
+                                    continue
+                                while not stop_ev.is_set():
+                                    try:
+                                        frame_q.put((raw_idx, rgb), timeout=0.1)
+                                        break
+                                    except queue.Full:
+                                        continue
+                        except Exception:
+                            pass
+                        finally:
+                            try:
+                                frame_q.put(None, timeout=0.5)
+                            except Exception:
+                                pass
+
+                    reader_thread = threading.Thread(
+                        target=_reader_worker, name="vidstd-ffmpeg-prefetch", daemon=True
+                    )
+                    reader_thread.start()
+                    try:
+                        while True:
+                            item = frame_q.get()
+                            if item is None:
+                                break
+                            raw_idx, rgb = item
+                            yield raw_idx, rgb, (raw_idx == 0)
+                            yielded += 1
+                            if max_frames and yielded >= max_frames:
+                                break
+                    finally:
+                        stop_ev.set()
+                        if proc.poll() is None:
+                            try:
+                                proc.terminate()
+                            except Exception:
+                                pass
+                        # Drain queue so reader thread cannot block on put()
+                        while reader_thread.is_alive():
+                            try:
+                                frame_q.get_nowait()
+                            except queue.Empty:
+                                reader_thread.join(timeout=0.05)
+                        if proc.stdout:
+                            try:
+                                proc.stdout.close()
+                            except Exception:
+                                pass
+                        if proc.poll() is None:
+                            try:
+                                proc.wait(timeout=3)
+                            except Exception:
+                                try:
+                                    proc.kill()
+                                except Exception:
+                                    pass
 
                 if yielded == 0 and cv2_fallback is not None:
                     yield from cv2_fallback()
