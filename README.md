@@ -2,7 +2,7 @@
 
 ![IMGSTD & VIDSTD — Let Any Non-Vision Model See Images & Video](assets/hero-banner.jpg)
 
-# IMGSTD & VIDSTD (v1.0)
+# IMGSTD & VIDSTD (v1.1)
 
 **Semantic-Lossless 8-bit Media Index & Non-Vision AI Reference CLI / MCP Toolkit**
 
@@ -12,6 +12,15 @@
 </div>
 
 `IMGSTD` & `VIDSTD` index 8-bit images and videos into self-describing UTF-8 **semantic containers** (`[HDR]`, `[SEM]`, `[TXT]`, `[TIMELINE_INDEX]`) readable by any text-only LLM in milliseconds via $\mathcal{O}(1)$ byte-offset seeking — while optionally storing a bit-exact `YCoCg-R + Delta + Zstd + Base85` residual (`MSE = 0.0`, embedded `SHA-256` corruption check) or emitting ultra-compact **Semantic Reference** files (`vid-ref`).
+
+> **Best Quality (Richest Output):** Combines objects, OCR, camera/entity tracking, **Pure-ONNX `SmolVLM2` generative captions**, **PANNs audio events**, and **speech transcripts (`--stt`)** — *takes longer to run than the default fast `vid-ref` mode (especially on videos with many scenes or on CPU)*:
+> ```bash
+> vidstd vid-ref "video.mp4" --smolvlm2 --stt -o "video_ref.vidstd"
+> ```
+> For maximum speed (default lightweight Pure-ONNX), omit `--smolvlm2 --stt`:
+> ```bash
+> vidstd vid-ref "video.mp4" -o "video_ref.vidstd"
+> ```
 
 ---
 
