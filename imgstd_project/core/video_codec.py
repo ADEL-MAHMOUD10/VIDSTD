@@ -6,6 +6,7 @@ and 100.000% Bit-Exact Video Reconstruction (MSE = 0.0, SHA-256 verified).
 
 import os
 import sys
+import math
 import time
 import shutil
 import hashlib
@@ -33,6 +34,66 @@ from .media_io import (
 from .ego_motion import CameraEgoMotionTracker
 from .vlm_captioner import get_vlm_captioner, SmolVLM2Captioner
 from .scene_clip import get_mobileclip_analyzer
+
+
+MAX_TIMELINE_BYTES = 64 * 1024 * 1024     # 64 MB ceiling for [TIMELINE_INDEX]
+MAX_GOP_TABLE_BYTES = 64 * 1024 * 1024    # 64 MB ceiling for [GOP_OFFSET_TABLE]
+MAX_GOP_BLOCK_BYTES = 256 * 1024 * 1024   # 256 MB ceiling for any single [GOP:...] block
+MAX_AUD_BYTES = 512 * 1024 * 1024         # 512 MB ceiling for embedded [AUD] block
+
+
+def validate_vidstd_header(hdr: Dict[str, Any], stream_size: Optional[int] = None) -> None:
+    """
+    Centralized strict validator for parsed `[VID_HDR]` metadata before any seek/read/decode.
+    Prevents negative seeks, OOB slicing, memory-exhaustion lengths, invalid FPS/dimensions,
+    and overlapping container sections on untrusted `.vidstd` inputs.
+    """
+    _validate_dimensions(int(hdr.get("W", 0)), int(hdr.get("H", 0)), int(hdr.get("C", 0)))
+
+    fps = float(hdr.get("FPS", 0.0))
+    if not math.isfinite(fps) or fps <= 0.0 or fps > 1000.0:
+        raise ValueError(f"Invalid VIDSTD FPS in [VID_HDR]: {fps}")
+
+    total_frames = int(hdr.get("TOTAL_FRAMES", -1))
+    gop_size = int(hdr.get("GOP_SIZE", 0))
+    total_gops = int(hdr.get("TOTAL_GOPS", -1))
+    scene_count = int(hdr.get("SCENE_COUNT", -1))
+    if total_frames < 0:
+        raise ValueError(f"Invalid VIDSTD TOTAL_FRAMES: {total_frames}")
+    if gop_size < 1:
+        raise ValueError(f"Invalid VIDSTD GOP_SIZE: {gop_size}")
+    if total_gops < 0 or scene_count < 0:
+        raise ValueError(f"Invalid VIDSTD counts: TOTAL_GOPS={total_gops}, SCENE_COUNT={scene_count}")
+
+    sections = [
+        ("TIMELINE", int(hdr.get("TIMELINE_OFFSET", -1)), int(hdr.get("TIMELINE_LEN", -1)), MAX_TIMELINE_BYTES),
+        ("GOP_TABLE", int(hdr.get("GOP_TABLE_OFFSET", -1)), int(hdr.get("GOP_TABLE_LEN", -1)), MAX_GOP_TABLE_BYTES),
+        ("AUD", int(hdr.get("AUD_OFFSET", 0)), int(hdr.get("AUD_LEN", 0)), MAX_AUD_BYTES),
+    ]
+    active_spans: List[Tuple[int, int, str]] = []
+    for name, off, ln, max_ln in sections:
+        if off < 0 or ln < 0:
+            raise ValueError(f"Invalid negative section bounds for {name}: offset={off}, len={ln}.")
+        if ln > max_ln:
+            raise ValueError(f"VIDSTD {name} section length {ln} exceeds safety ceiling ({max_ln} bytes).")
+        if ln == 0 and off == 0:
+            continue
+        if stream_size is not None:
+            if off > stream_size or ln > (stream_size - off):
+                raise ValueError(
+                    f"VIDSTD {name} section (offset={off}, len={ln}) exceeds stream size ({stream_size} bytes)."
+                )
+        if ln > 0:
+            active_spans.append((off, off + ln, name))
+
+    active_spans.sort(key=lambda item: item[0])
+    for i in range(1, len(active_spans)):
+        prev_start, prev_end, prev_name = active_spans[i - 1]
+        cur_start, _, cur_name = active_spans[i]
+        if cur_start < prev_end:
+            raise ValueError(
+                f"Overlapping VIDSTD sections: {prev_name} [{prev_start},{prev_end}) overlaps {cur_name} at {cur_start}."
+            )
 
 
 class VideoEncoder:
@@ -969,9 +1030,11 @@ class VideoDecoder:
 
         # Handle file seek directly if source is a file path (guard length against raw stream strings on Windows)
         if (not vidstd_source.startswith("VIDSTD::")) and len(vidstd_source) < 4096 and os.path.exists(vidstd_source):
+            file_size = os.path.getsize(vidstd_source)
             with open(vidstd_source, "rb") as f:
                 stream_head = f.read(16384).decode("utf-8", errors="replace")
                 hdr = self._parse_vid_hdr(stream_head)
+                validate_vidstd_header(hdr, stream_size=file_size)
                 if hdr.get("MODE") == "SEMANTIC_REF":
                     raise ValueError("Cannot extract pixels from a MODE:SEMANTIC_REF reference file (no pixel residuals stored). Use vid-inspect for AI analysis.")
                 gop_table_offset = hdr["GOP_TABLE_OFFSET"]
@@ -979,7 +1042,7 @@ class VideoDecoder:
 
                 f.seek(gop_table_offset)
                 gop_table_str = f.read(gop_table_len).decode("utf-8")
-                gop_rows = self._parse_gop_table(gop_table_str)
+                gop_rows = self._parse_gop_table(gop_table_str, stream_size=file_size, total_frames=hdr["TOTAL_FRAMES"])
 
                 # Locate target GOP row containing frame_index
                 target_gop = None
@@ -997,8 +1060,11 @@ class VideoDecoder:
             stream = self._read_stream(vidstd_source)
             stream_bytes = stream.encode("utf-8")
             hdr = self._parse_vid_hdr(stream)
+            validate_vidstd_header(hdr, stream_size=len(stream_bytes))
+            if hdr.get("MODE") == "SEMANTIC_REF":
+                raise ValueError("Cannot extract pixels from a MODE:SEMANTIC_REF reference file (no pixel residuals stored). Use vid-inspect for AI analysis.")
             gop_table_str = self._extract_block(stream, hdr, "GOP_TABLE")
-            gop_rows = self._parse_gop_table(gop_table_str)
+            gop_rows = self._parse_gop_table(gop_table_str, stream_size=len(stream_bytes), total_frames=hdr["TOTAL_FRAMES"])
 
             target_gop = None
             for row in gop_rows:
@@ -1084,8 +1150,14 @@ class VideoDecoder:
         t_elapsed = (time.perf_counter() - t_start) * 1000.0
 
         if output_image_path:
-            save_img = cv2.cvtColor(target_frame, cv2.COLOR_RGB2BGR) if c == 3 else target_frame
-            cv2.imwrite(output_image_path, save_img)
+            if c == 3:
+                save_img = cv2.cvtColor(target_frame, cv2.COLOR_RGB2BGR)
+            elif c == 4:
+                save_img = cv2.cvtColor(target_frame, cv2.COLOR_RGBA2BGRA)
+            else:
+                save_img = target_frame
+            if not cv2.imwrite(output_image_path, save_img):
+                raise OSError(f"Failed to write extracted frame to '{output_image_path}'.")
 
         metrics = {
             "frame_index": frame_index,
@@ -1113,11 +1185,14 @@ class VideoDecoder:
 
         src_file = None
         stream_bytes = b""
+        stream_size = 0
         try:
             if is_file:
+                stream_size = os.path.getsize(vidstd_source)
                 src_file = open(vidstd_source, "rb")
                 stream_head = src_file.read(16384).decode("utf-8", errors="replace")
                 hdr = self._parse_vid_hdr(stream_head)
+                validate_vidstd_header(hdr, stream_size=stream_size)
                 src_file.seek(hdr["GOP_TABLE_OFFSET"])
                 gop_table_str = src_file.read(hdr["GOP_TABLE_LEN"]).decode("utf-8")
                 aud_str = ""
@@ -1127,7 +1202,9 @@ class VideoDecoder:
             else:
                 stream = self._read_stream(vidstd_source)
                 stream_bytes = stream.encode("utf-8")
+                stream_size = len(stream_bytes)
                 hdr = self._parse_vid_hdr(stream)
+                validate_vidstd_header(hdr, stream_size=stream_size)
                 gop_table_str = self._extract_block(stream, hdr, "GOP_TABLE")
                 aud_str = self._extract_block(stream, hdr, "AUD") if hdr.get("AUD_LEN", 0) > 0 else ""
 
@@ -1138,7 +1215,7 @@ class VideoDecoder:
             total_frames = hdr["TOTAL_FRAMES"]
             if hdr.get("MODE") == "SEMANTIC_REF":
                 raise ValueError("Cannot decode pixels from a MODE:SEMANTIC_REF reference file (no pixel residuals stored). Use the original source video or vid-inspect for AI analysis.")
-            gop_rows = self._parse_gop_table(gop_table_str)
+            gop_rows = self._parse_gop_table(gop_table_str, stream_size=stream_size, total_frames=total_frames)
 
             audio_bytes = None
             audio_format = None
@@ -1298,9 +1375,13 @@ class VideoDecoder:
         offset_k = f"{block_name}_OFFSET"
         len_k = f"{block_name}_LEN"
         if offset_k in hdr and len_k in hdr:
-            off = hdr[offset_k]
-            ln = hdr[len_k]
+            off = int(hdr[offset_k])
+            ln = int(hdr[len_k])
             stream_bytes = stream.encode("utf-8")
+            if off < 0 or ln < 0 or off > len(stream_bytes) or ln > (len(stream_bytes) - off):
+                raise ValueError(
+                    f"Malformed VIDSTD {block_name} bounds: offset={off}, len={ln}, stream_size={len(stream_bytes)}."
+                )
             return stream_bytes[off:off + ln].decode("utf-8")
         # Fallback
         tag_open = f"[{block_name}]"
@@ -1311,8 +1392,14 @@ class VideoDecoder:
             return stream[s:e + len(tag_close)]
         return ""
 
-    def _parse_gop_table(self, table_str: str) -> List[Dict[str, Any]]:
+    def _parse_gop_table(
+        self,
+        table_str: str,
+        stream_size: Optional[int] = None,
+        total_frames: Optional[int] = None,
+    ) -> List[Dict[str, Any]]:
         rows = []
+        prev_end_f = -1
         for line in table_str.strip().split("\n"):
             line = line.strip()
             if not line.startswith("GOP:"):
@@ -1323,7 +1410,7 @@ class VideoDecoder:
                 if ":" in p:
                     k, v = p.split(":", 1)
                     p_map[k] = v
-            rows.append({
+            row = {
                 "gop_idx": int(p_map["GOP"]),
                 "start_f": int(p_map["START_F"]),
                 "end_f": int(p_map["END_F"]),
@@ -1331,7 +1418,29 @@ class VideoDecoder:
                 "byte_offset": int(p_map["BYTE_OFFSET"]),
                 "byte_len": int(p_map["BYTE_LEN"]),
                 "sha256": p_map.get("GOP_SHA256", "")
-            })
+            }
+            if row["gop_idx"] < 0 or row["start_f"] < 0 or row["end_f"] < row["start_f"]:
+                raise ValueError(f"Malformed GOP entry frame range: {row}")
+            if row["start_f"] <= prev_end_f:
+                raise ValueError(
+                    f"Non-monotonic or overlapping GOP frame range: start_f={row['start_f']} <= prev_end_f={prev_end_f}."
+                )
+            if total_frames is not None and total_frames > 0 and row["end_f"] >= total_frames:
+                raise ValueError(
+                    f"GOP end_f={row['end_f']} exceeds TOTAL_FRAMES={total_frames}."
+                )
+            if row["byte_offset"] < 0 or row["byte_len"] <= 0 or row["byte_len"] > MAX_GOP_BLOCK_BYTES:
+                raise ValueError(
+                    f"Malformed GOP byte bounds: offset={row['byte_offset']}, len={row['byte_len']}."
+                )
+            if stream_size is not None and (
+                row["byte_offset"] > stream_size or row["byte_len"] > (stream_size - row["byte_offset"])
+            ):
+                raise ValueError(
+                    f"GOP byte range [{row['byte_offset']}, {row['byte_offset'] + row['byte_len']}) exceeds stream size ({stream_size})."
+                )
+            prev_end_f = row["end_f"]
+            rows.append(row)
         return rows
 
 
@@ -1382,10 +1491,12 @@ class VideoInspector:
 
         is_file = (not vidstd_source.startswith("VIDSTD::")) and len(vidstd_source) < 4096 and os.path.exists(vidstd_source)
         if is_file:
+            file_size = os.path.getsize(vidstd_source)
             with open(vidstd_source, "rb") as f:
                 stream_head = f.read(16384).decode("utf-8", errors="replace")
                 decoder = VideoDecoder()
                 hdr = decoder._parse_vid_hdr(stream_head)
+                validate_vidstd_header(hdr, stream_size=file_size)
                 timeline_offset = hdr["TIMELINE_OFFSET"]
                 timeline_len = hdr["TIMELINE_LEN"]
 
@@ -1396,6 +1507,7 @@ class VideoInspector:
             stream_bytes = stream.encode("utf-8")
             decoder = VideoDecoder()
             hdr = decoder._parse_vid_hdr(stream)
+            validate_vidstd_header(hdr, stream_size=len(stream_bytes))
             off = hdr["TIMELINE_OFFSET"]
             ln = hdr["TIMELINE_LEN"]
             timeline_str = stream_bytes[off:off + ln].decode("utf-8")

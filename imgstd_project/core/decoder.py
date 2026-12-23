@@ -97,7 +97,8 @@ class IMGSTDDecoder:
                 save_img = cv2.cvtColor(reconstructed, cv2.COLOR_RGB2BGR)
             elif c == 4:
                 save_img = cv2.cvtColor(reconstructed, cv2.COLOR_RGBA2BGRA)
-            cv2.imwrite(output_image_path, save_img, [cv2.IMWRITE_PNG_COMPRESSION, 1])
+            if not cv2.imwrite(output_image_path, save_img, [cv2.IMWRITE_PNG_COMPRESSION, 1]):
+                raise OSError(f"Failed to write decoded image to '{output_image_path}'.")
             metrics["output_path"] = output_image_path
 
         return reconstructed, metrics

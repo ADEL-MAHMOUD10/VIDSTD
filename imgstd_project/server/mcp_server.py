@@ -325,16 +325,36 @@ def update_settings(
 
 
 def _load_stream_or_path(imgstd_code: str) -> str:
-    """Safely loads a bounded raw IMGSTD stream or reads a strictly sandbox-contained UTF-8 file."""
+    """
+    Safely loads a bounded raw IMGSTD stream or reads a strictly sandbox-contained UTF-8 file.
+    Uses a single descriptor (`O_NOFOLLOW` where supported + `fstat` regular-file & size checks)
+    to narrow filesystem TOCTOU symlink-swap windows.
+    """
+    import stat as _stat
+
     if not isinstance(imgstd_code, str) or not imgstd_code:
         raise ValueError("imgstd_code must be a non-empty stream or sandbox file path.")
     if imgstd_code.startswith("IMGSTD::"):
         _validate_inline_stream_size(imgstd_code)
         return imgstd_code
     safe_path = resolve_sandbox_path(imgstd_code, must_exist=True)
-    if os.path.getsize(safe_path) > MAX_MCP_INLINE_STREAM_BYTES:
-        raise ValueError(f"IMGSTD file exceeds inspect/recolor memory limit ({MAX_MCP_INLINE_STREAM_BYTES} bytes).")
-    with open(safe_path, "r", encoding="utf-8") as f:
+    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(safe_path, open_flags)
+    except OSError as exc:
+        raise PermissionError(f"Refused unsafe file open inside sandbox: '{imgstd_code}' ({exc}).") from exc
+    try:
+        st = os.fstat(fd)
+        if not _stat.S_ISREG(st.st_mode):
+            raise PermissionError(f"Access denied: '{imgstd_code}' is not a regular file.")
+        if st.st_size > MAX_MCP_INLINE_STREAM_BYTES:
+            raise ValueError(
+                f"IMGSTD file exceeds inspect/recolor memory limit ({MAX_MCP_INLINE_STREAM_BYTES} bytes)."
+            )
+    except Exception:
+        os.close(fd)
+        raise
+    with os.fdopen(fd, "r", encoding="utf-8") as f:
         return f.read()
 
 

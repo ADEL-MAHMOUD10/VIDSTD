@@ -105,9 +105,18 @@ def decode_delta_frame(
 ) -> Tuple[np.ndarray, Dict[str, Any]]:
     """
     Reconstruct *curr* from *prev* and *delta_stream*.
-    Guaranteed to produce bit-exact *curr* for any (prev, curr) pair.
+    Guaranteed to produce bit-exact *curr* for any (prev, curr) pair while strictly
+    validating untrusted stream headers, block bounds, and payload integrity against `prev.shape`.
     """
     t_start = time.perf_counter()
+
+    if not isinstance(prev, np.ndarray) or prev.dtype != np.uint8 or prev.ndim not in (2, 3):
+        raise ValueError("Previous frame must be a 2D or 3D uint8 NumPy array.")
+
+    exp_h, exp_w = int(prev.shape[0]), int(prev.shape[1])
+    exp_c = int(prev.shape[2]) if prev.ndim == 3 else 1
+    if exp_h <= 0 or exp_w <= 0 or exp_c not in (1, 3, 4):
+        raise ValueError(f"Unsupported previous frame shape: {prev.shape}")
 
     lines = delta_stream.splitlines()
     if not lines or lines[0] != "VIDSTD_DELTA":
@@ -125,40 +134,97 @@ def decode_delta_frame(
     if data_b85 is None:
         raise ValueError("VIDSTD_DELTA stream missing DATA section.")
 
+    for req_k in ("H", "W", "C", "BY", "BX"):
+        if req_k not in meta:
+            raise ValueError(f"VIDSTD_DELTA stream missing required header field '{req_k}'.")
+
     h, w, c = int(meta["H"]), int(meta["W"]), int(meta["C"])
     blocks_y, blocks_x = int(meta["BY"]), int(meta["BX"])
-    total_blocks = blocks_y * blocks_x
+    exp_by = (exp_h + BLOCK_SIZE - 1) // BLOCK_SIZE
+    exp_bx = (exp_w + BLOCK_SIZE - 1) // BLOCK_SIZE
 
-    # Decompress payload
+    if (h, w, c) != (exp_h, exp_w, exp_c):
+        raise ValueError(
+            f"VIDSTD_DELTA dimension mismatch: stream=({h},{w},{c}) vs prev=({exp_h},{exp_w},{exp_c})."
+        )
+    if (blocks_y, blocks_x) != (exp_by, exp_bx):
+        raise ValueError(
+            f"VIDSTD_DELTA block grid mismatch: stream=({blocks_y},{blocks_x}) vs expected=({exp_by},{exp_bx})."
+        )
+
+    total_blocks = exp_by * exp_bx
+    expected_changed: int | None = None
+    if "CHANGED" in meta:
+        expected_changed = int(meta["CHANGED"])
+        if expected_changed < 0 or expected_changed > total_blocks:
+            raise ValueError(
+                f"VIDSTD_DELTA invalid CHANGED count {expected_changed} (total_blocks={total_blocks})."
+            )
+
+    header_size = 4 * 2  # 4 × uint16 = 8 bytes
+    # Derive decompression ceiling strictly from trusted `prev.shape` (never untrusted header values)
+    max_delta_bytes = total_blocks + total_blocks * (header_size + BLOCK_SIZE * BLOCK_SIZE * exp_c)
     dctx = zstd.ZstdDecompressor()
-    max_delta_bytes = blocks_y * blocks_x * (1 + BLOCK_SIZE * BLOCK_SIZE * c) + 4096
     payload = dctx.decompress(b85decode(data_b85), max_output_size=max_delta_bytes)
+
+    if len(payload) < total_blocks:
+        raise ValueError(
+            f"Truncated VIDSTD_DELTA payload: expected at least {total_blocks} flag bytes, got {len(payload)}."
+        )
 
     # Split into changed_flags and block data
     flags_bytes = payload[:total_blocks]
     changed_flags = np.frombuffer(flags_bytes, dtype=np.uint8)
+    if not np.all((changed_flags == 0) | (changed_flags == 1)):
+        raise ValueError("Malformed VIDSTD_DELTA payload: changed_flags contains values outside {0, 1}.")
+
+    actual_changed = int(np.sum(changed_flags))
+    if expected_changed is not None and actual_changed != expected_changed:
+        raise ValueError(
+            f"VIDSTD_DELTA CHANGED mismatch: header={expected_changed}, flags={actual_changed}."
+        )
 
     # Start from copy of prev
     curr = prev.copy()
 
-    # Reconstruct changed blocks
-    offset = total_blocks  # byte offset into payload
-    header_size = 4 * 2  # 4 × uint16 = 8 bytes
+    # Reconstruct changed blocks with strict coordinate, size, and payload boundary checks
+    offset = total_blocks
+    payload_len = len(payload)
 
     for idx in range(total_blocks):
         if changed_flags[idx] == 0:
             continue
-        # Read header
+        if offset + header_size > payload_len:
+            raise ValueError(f"Truncated VIDSTD_DELTA block header at block {idx}.")
         header = np.frombuffer(payload[offset: offset + header_size], dtype=np.uint16)
         offset += header_size
         by_i, bx_i, blk_h, blk_w = int(header[0]), int(header[1]), int(header[2]), int(header[3])
-        # Read pixel data
-        blk_bytes = blk_h * blk_w * c
+
+        exp_by_i, exp_bx_i = divmod(idx, exp_bx)
+        if by_i != exp_by_i or bx_i != exp_bx_i:
+            raise ValueError(
+                f"VIDSTD_DELTA block coordinate mismatch at idx {idx}: got ({by_i},{bx_i}), expected ({exp_by_i},{exp_bx_i})."
+            )
+        y0, x0 = by_i * BLOCK_SIZE, bx_i * BLOCK_SIZE
+        max_bh = min(BLOCK_SIZE, exp_h - y0)
+        max_bw = min(BLOCK_SIZE, exp_w - x0)
+        if blk_h <= 0 or blk_w <= 0 or blk_h > max_bh or blk_w > max_bw:
+            raise ValueError(
+                f"VIDSTD_DELTA invalid block size ({blk_h}x{blk_w}) at ({by_i},{bx_i}); max ({max_bh}x{max_bw})."
+            )
+
+        blk_bytes = blk_h * blk_w * exp_c
+        if offset + blk_bytes > payload_len:
+            raise ValueError(f"Truncated VIDSTD_DELTA block pixel data at block {idx}.")
         blk_data = np.frombuffer(payload[offset: offset + blk_bytes], dtype=np.uint8)
         offset += blk_bytes
-        blk = blk_data.reshape((blk_h, blk_w, c) if c > 1 else (blk_h, blk_w))
-        y0, x0 = by_i * BLOCK_SIZE, bx_i * BLOCK_SIZE
+        blk = blk_data.reshape((blk_h, blk_w, exp_c) if prev.ndim == 3 else (blk_h, blk_w))
         curr[y0: y0 + blk_h, x0: x0 + blk_w] = blk
+
+    if offset != payload_len:
+        raise ValueError(
+            f"Malformed VIDSTD_DELTA payload: {payload_len - offset} unexpected trailing bytes."
+        )
 
     t_ms = (time.perf_counter() - t_start) * 1000.0
     metrics_out: Dict[str, Any] = {

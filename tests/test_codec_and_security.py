@@ -2374,3 +2374,137 @@ class TestSecurityReviewHardening:
         monkeypatch.setattr(ort, "InferenceSession", lambda *a, **kw: slow_cpu)
         chosen_dgpu = ext_mod._select_faster_dml_or_cpu_session("fake.onnx", fast_dml)
         assert chosen_dgpu is fast_dml
+
+    def test_base85_strict_validation_and_python_rust_parity(self):
+        import base64
+        from imgstd_project.core import fast_b85
+        from imgstd_project.core._rust_bridge import RUST_ACCEL
+
+        # 1. Randomized valid roundtrip parity across tiny and large sizes (all mod-4 lengths)
+        rng = np.random.default_rng(42)
+        for sz in (0, 1, 2, 3, 4, 17, 63, 64, 65, 66, 67, 255, 1024, 2049):
+            raw = rng.integers(0, 256, size=sz, dtype=np.uint8).tobytes()
+            enc_py = fast_b85._b85encode_py(raw)
+            enc_std = base64.b85encode(raw).decode("ascii")
+            assert enc_py == enc_std
+            assert fast_b85._b85decode_py(enc_py) == raw
+            if RUST_ACCEL is not None:
+                assert RUST_ACCEL.b85encode_rs(raw) == enc_py
+                assert RUST_ACCEL.b85decode_rs(enc_py) == raw
+
+        # 2. Malformed inputs (>= 64 chars) rejected identically by Python fallback AND Rust
+        malformed_cases = [
+            "0" * 64 + "[" + "0" * 15,      # '[' is NOT in RFC-1924 alphabet
+            "0" * 66,                       # length mod 5 == 1 (invalid)
+            "~" * 70,                       # chunk overflow (> 0xFFFFFFFF)
+            "0" * 64 + "\u0627" + "0" * 15, # non-ASCII
+        ]
+        for bad in malformed_cases:
+            with pytest.raises(ValueError):
+                fast_b85._b85decode_py(bad)
+            if RUST_ACCEL is not None:
+                with pytest.raises(ValueError):
+                    RUST_ACCEL.b85decode_rs(bad)
+
+    def test_vidstd_header_and_gop_strict_validation(self, tmp_path):
+        from imgstd_project.core import video_codec as vc_mod
+
+        valid_hdr = {
+            "W": 64, "H": 64, "C": 3, "FPS": 24.0,
+            "TOTAL_FRAMES": 10, "GOP_SIZE": 24, "TOTAL_GOPS": 1, "SCENE_COUNT": 1,
+            "TIMELINE_OFFSET": 100, "TIMELINE_LEN": 50,
+            "GOP_TABLE_OFFSET": 160, "GOP_TABLE_LEN": 40,
+            "AUD_OFFSET": 0, "AUD_LEN": 0,
+        }
+        vc_mod.validate_vidstd_header(valid_hdr, stream_size=500)
+
+        # Negative offset
+        bad_neg = dict(valid_hdr, TIMELINE_OFFSET=-5)
+        with pytest.raises(ValueError, match="negative"):
+            vc_mod.validate_vidstd_header(bad_neg, stream_size=500)
+
+        # Out-of-bounds length > file size
+        bad_oob = dict(valid_hdr, TIMELINE_LEN=9999)
+        with pytest.raises(ValueError, match="exceeds stream size"):
+            vc_mod.validate_vidstd_header(bad_oob, stream_size=500)
+
+        # Overlapping sections
+        bad_overlap = dict(valid_hdr, GOP_TABLE_OFFSET=120)
+        with pytest.raises(ValueError, match="Overlapping"):
+            vc_mod.validate_vidstd_header(bad_overlap, stream_size=500)
+
+        # Zero / negative FPS
+        bad_fps = dict(valid_hdr, FPS=0.0)
+        with pytest.raises(ValueError, match="FPS"):
+            vc_mod.validate_vidstd_header(bad_fps, stream_size=500)
+
+        # VideoInspector.inspect rejects corrupted file offsets before seek/read
+        bad_file = tmp_path / "corrupt.vidstd"
+        bad_file.write_text(
+            "VIDSTD::V01\n[VID_HDR]\n"
+            "W:64|H:64|C:3|FPS:24.000|TOTAL_FRAMES:5|DURATION:0.21s\n"
+            "GOP_SIZE:24|TOTAL_GOPS:0|SCENE_COUNT:1|MODE:SEMANTIC_REF\n"
+            "TIMELINE_OFFSET:0000000010|TIMELINE_LEN:0099999999\n"
+            "GOP_TABLE_OFFSET:0000000000|GOP_TABLE_LEN:0000000000\n"
+            "AUD_OFFSET:0000000000|AUD_LEN:0000000000\n"
+            "STREAM_SHA256:SEMANTIC_REF\n[/VID_HDR]\n",
+            encoding="utf-8",
+        )
+        with pytest.raises(ValueError, match="safety ceiling|exceeds stream size"):
+            vc_mod.inspect_vidstd(str(bad_file))
+
+        # GOP table rejects OOB byte offsets and out-of-range end_f
+        dec = vc_mod.VideoDecoder()
+        bad_gop = "[GOP_OFFSET_TABLE]\nGOP:000|START_F:0|END_F:99|SCENE:001|BYTE_OFFSET:0000000200|BYTE_LEN:0000000100|GOP_SHA256:abc\n[/GOP_OFFSET_TABLE]"
+        with pytest.raises(ValueError, match="exceeds TOTAL_FRAMES"):
+            dec._parse_gop_table(bad_gop, stream_size=500, total_frames=10)
+        bad_gop_oob = "[GOP_OFFSET_TABLE]\nGOP:000|START_F:0|END_F:4|SCENE:001|BYTE_OFFSET:0000000450|BYTE_LEN:0000000100|GOP_SHA256:abc\n[/GOP_OFFSET_TABLE]"
+        with pytest.raises(ValueError, match="exceeds stream size"):
+            dec._parse_gop_table(bad_gop_oob, stream_size=500, total_frames=10)
+
+    def test_video_delta_strict_validation_and_imwrite_failure(self, monkeypatch, tmp_path):
+        import cv2
+        import zstandard as zstd
+        from imgstd_project.core.video_delta import encode_delta_frame, decode_delta_frame
+        from imgstd_project.core.fast_b85 import b85encode
+        from imgstd_project.core import decoder as dec_mod
+        from imgstd_project.core.encoder import encode_image
+
+        prev = np.full((32, 32, 3), 40, dtype=np.uint8)
+        curr = prev.copy()
+        curr[0:16, 0:16] = (200, 100, 50)
+
+        stream, _ = encode_delta_frame(prev, curr)
+        restored, _ = decode_delta_frame(stream, prev)
+        assert np.array_equal(restored, curr)
+
+        # 1. Dimension mismatch vs prev.shape rejected
+        with pytest.raises(ValueError, match="dimension mismatch"):
+            decode_delta_frame(stream.replace("H:32", "H:64"), prev)
+
+        # 2. Forged huge BY/BX rejected
+        with pytest.raises(ValueError, match="block grid mismatch"):
+            decode_delta_frame(stream.replace("BY:2", "BY:9999"), prev)
+
+        # 3. CHANGED count mismatch rejected
+        with pytest.raises(ValueError, match="CHANGED mismatch"):
+            decode_delta_frame(stream.replace("CHANGED:1", "CHANGED:2"), prev)
+
+        # 4. Truncated compressed payload rejected
+        trunc_b85 = b85encode(zstd.ZstdCompressor().compress(b"\x01\x00\x00\x00\x00\x00"))
+        trunc_stream = f"VIDSTD_DELTA\nH:32\nW:32\nC:3\nBY:2\nBX:2\nCHANGED:1\nDATA:{trunc_b85}"
+        with pytest.raises(ValueError, match="Truncated"):
+            decode_delta_frame(trunc_stream, prev)
+
+        # 5. Trailing unexpected bytes rejected
+        # Build valid 0-changed payload (4 zero flag bytes) + 5 trailing garbage bytes
+        extra_b85 = b85encode(zstd.ZstdCompressor().compress(b"\x00\x00\x00\x00EXTRA"))
+        extra_stream = f"VIDSTD_DELTA\nH:32\nW:32\nC:3\nBY:2\nBX:2\nCHANGED:0\nDATA:{extra_b85}"
+        with pytest.raises(ValueError, match="trailing bytes"):
+            decode_delta_frame(extra_stream, prev)
+
+        # 6. decoder.py raises OSError when cv2.imwrite fails
+        code, _ = encode_image(prev)
+        monkeypatch.setattr(cv2, "imwrite", lambda *_a, **_kw: False)
+        with pytest.raises(OSError, match="Failed to write decoded image"):
+            dec_mod.decode_imgstd(code, output_image_path=str(tmp_path / "fail.png"))
