@@ -54,6 +54,16 @@ class _SmolVLM2OnnxEngine:
         self.tokenizer = Tokenizer.from_file(tok_path)
 
         def _open_sess(path: str):
+            # DirectML suffers severe dynamic-shape KV-cache reallocation & q4 CPU<->GPU
+            # ping-pong on autoregressive decoders (measured ~3x slower than CPU on RTX 3070).
+            # Keep vision/audio models on DirectML, and run SmolVLM2 q4/int8 ONNX on CPU unless
+            # native CUDA/ROCm is active.
+            from .config import get_ort_providers
+            top_prov = (get_ort_providers() or ["CPUExecutionProvider"])[0]
+            if top_prov == "DmlExecutionProvider":
+                so = ort.SessionOptions()
+                so.log_severity_level = 3
+                return ort.InferenceSession(path, sess_options=so, providers=["CPUExecutionProvider"])
             try:
                 return create_ort_session(path)
             except Exception:
