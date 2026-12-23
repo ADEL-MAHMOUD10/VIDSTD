@@ -241,7 +241,17 @@ def cmd_vid_encode(args):
     print(f"    - Output File Size:  {metrics['output_size_bytes'] / 1024.0:.1f} KB")
     tb = metrics.get("timing_breakdown_ms")
     if isinstance(tb, dict):
-        parts = [f"Decode/Vision={tb.get('decode_vision_ms', 0.0) / 1000.0:.2f}s"]
+        parts = []
+        if "decode_ms" in tb:
+            parts.append(f"Decode={tb.get('decode_ms', 0.0) / 1000.0:.2f}s")
+            if tb.get("kf_fetch_ms", 0.0) > 0:
+                parts.append(f"KF-Seek={tb['kf_fetch_ms'] / 1000.0:.2f}s")
+            if tb.get("vision_ms", 0.0) > 0:
+                parts.append(f"Vision(I)={tb['vision_ms'] / 1000.0:.2f}s")
+            if tb.get("track_ms", 0.0) > 0:
+                parts.append(f"Track(P)={tb['track_ms'] / 1000.0:.2f}s")
+        else:
+            parts.append(f"Decode/Vision={tb.get('decode_vision_ms', 0.0) / 1000.0:.2f}s")
         if tb.get("audio_panns_ms", 0.0) > 0:
             parts.append(f"Audio(PANNs)={tb['audio_panns_ms'] / 1000.0:.2f}s")
         if tb.get("smolvlm2_ms", 0.0) > 0:

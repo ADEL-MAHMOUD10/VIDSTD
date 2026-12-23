@@ -189,6 +189,10 @@ class VideoEncoder:
         t_audio_ms = 0.0
         t_smolvlm2_ms = 0.0
         t_transcript_ms = 0.0
+        t_decode_ms = 0.0
+        t_kf_fetch_ms = 0.0
+        t_vision_ms = 0.0
+        t_track_ms = 0.0
         pre_audio: Optional[Dict[str, Any]] = None
         audio_peak_times: List[float] = []
         audio_peak_ptr = 0
@@ -315,6 +319,7 @@ class VideoEncoder:
             )
             if should_run_vlm:
                 try:
+                    _tv0 = time.perf_counter()
                     vlm = get_vlm_captioner(enable_neural=True, scene_model=self.scene_model)
                     burst = list(scene_burst_frames)
                     peak_frames_for_vlm = [item[2] for item in sorted(collected_peaks[:3], key=lambda item: item[1])]
@@ -326,7 +331,6 @@ class VideoEncoder:
                         mid_pos = len(burst) // 2
                         for offset_i, p_frm in enumerate(peak_frames_for_vlm[:3]):
                             burst.insert(mid_pos + offset_i, p_frm)
-                    _tv0 = time.perf_counter()
                     clip_caption = vlm.caption_video_clip(burst[:6], fps=fps)
                     t_smolvlm2_ms += (time.perf_counter() - _tv0) * 1000.0
                     if clip_caption and "Empty video sequence" not in clip_caption:
@@ -355,7 +359,16 @@ class VideoEncoder:
             frame_iter = ((idx, frm, hints[idx]) for idx, frm in enumerate(raw_frames))
 
         try:
-            for f_idx, frame, is_key_hint in frame_iter:
+            frame_iter_obj = iter(frame_iter)
+            while True:
+                _td0 = time.perf_counter()
+                try:
+                    f_idx, frame, is_key_hint = next(frame_iter_obj)
+                except StopIteration:
+                    t_decode_ms += (time.perf_counter() - _td0) * 1000.0
+                    break
+                t_decode_ms += (time.perf_counter() - _td0) * 1000.0
+
                 sampled_count += 1
                 last_f_idx = f_idx
                 if not self.semantic_only:
@@ -375,8 +388,10 @@ class VideoEncoder:
                     pct = f"({(f_idx / total_est) * 100:.1f}%)" if total_est > 0 else ""
                     print(f"[*] Processed frame {f_idx}{est_str} {pct} | Scenes: {current_scene_num} | Timeline Speed: {cur_speed:.1f} FPS", flush=True)
 
+                _tk0 = time.perf_counter()
                 cam_tracker.process_frame(f_idx, frame, prev_frame)
                 decision, mad = self.cut_detector.evaluate(frame, prev_frame)
+                t_track_ms += (time.perf_counter() - _tk0) * 1000.0
                 is_scene_cut = (decision == "CUT" and f_idx > 0)
 
                 if is_scene_cut:
@@ -418,11 +433,13 @@ class VideoEncoder:
                 if self.semantic_only:
                     if f_idx == 0 or is_scene_cut:
                         i_frame_count += 1
-                        kf_frame = (
-                            keyframe_fetcher.fetch(f_idx, fallback=frame)
-                            if keyframe_fetcher is not None
-                            else frame
-                        )
+                        if keyframe_fetcher is not None:
+                            _tkf0 = time.perf_counter()
+                            kf_frame = keyframe_fetcher.fetch(f_idx, fallback=frame)
+                            t_kf_fetch_ms += (time.perf_counter() - _tkf0) * 1000.0
+                        else:
+                            kf_frame = frame
+                        _tvs0 = time.perf_counter()
                         v_code, enc_metrics = self._v04_encoder.encode(kf_frame, include_residuals=False)
                         scene_open_conf = float(enc_metrics.get("scene_confidence", 0.0))
                         insp = inspect_imgstd(v_code)
@@ -433,9 +450,12 @@ class VideoEncoder:
                             scene_summary=insp.get("scene_description") or insp.get("scene_summary", ""),
                             frame_width=w
                         )
+                        t_vision_ms += (time.perf_counter() - _tvs0) * 1000.0
                     else:
                         p_frame_count += 1
+                        _tk0 = time.perf_counter()
                         tracker.propagate_pframe(f_idx, frame, prev_frame, mad=mad, orig_size=(w, h))
+                        t_track_ms += (time.perf_counter() - _tk0) * 1000.0
 
                     prev_frame = frame
                     continue
@@ -766,6 +786,10 @@ class VideoEncoder:
             "encode_time_ms": round(t_elapsed, 2),
             "timing_breakdown_ms": {
                 "decode_vision_ms": round(t_decode_vision_ms, 1),
+                "decode_ms": round(t_decode_ms, 1),
+                "kf_fetch_ms": round(t_kf_fetch_ms, 1),
+                "vision_ms": round(t_vision_ms, 1),
+                "track_ms": round(t_track_ms, 1),
                 "audio_panns_ms": round(t_audio_ms, 1),
                 "smolvlm2_ms": round(t_smolvlm2_ms, 1),
                 "transcript_stt_ms": round(t_transcript_ms, 1),
