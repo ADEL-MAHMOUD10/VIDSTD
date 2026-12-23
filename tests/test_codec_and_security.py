@@ -2259,12 +2259,51 @@ class TestSecurityReviewHardening:
         enc = vc_mod.VideoEncoder(semantic_only=True, sample_fps=2.0, enable_audio=False, enable_smolvlm2=False, extract_subtitles=False)
         enc_calls = []
 
-        def _fake_v04(frame, include_residuals=False):
-            enc_calls.append(int(frame[0, 0, 0]))
+        def _fake_v04(frame, include_residuals=False, skip_scene_caption=False):
+            enc_calls.append((int(frame[0, 0, 0]), bool(skip_scene_caption)))
             return "IMGSTD::V04\n", {"scene_confidence": 0.9}
 
         monkeypatch.setattr(enc._v04_encoder, "encode", _fake_v04)
         _, metrics = enc.encode("virtual.mp4")
         assert metrics["scene_count"] == 1
         assert metrics["i_frames"] == 2
-        assert enc_calls == [100, 124]
+        assert enc_calls == [(100, False), (124, True)]
+
+    def test_rapidocr_gpu_ort_binding_and_fallback(self, monkeypatch):
+        from imgstd_project.core import ocr as ocr_mod
+        from imgstd_project.core import config as cfg_mod
+        from rapidocr_onnxruntime import utils as rocr_utils
+
+        import onnxruntime as ort
+        created_paths = []
+
+        def _spy_create(model_path, **kwargs):
+            created_paths.append(os.path.basename(model_path))
+            return ort.InferenceSession(model_path, providers=["CPUExecutionProvider"])
+
+        # 1. On CUDA host, RapidOCR routes all 3 models (Det, Cls, Rec) through create_ort_session()
+        monkeypatch.setattr(cfg_mod, "get_ort_providers", lambda: ["CUDAExecutionProvider", "CPUExecutionProvider"])
+        monkeypatch.setattr(cfg_mod, "preload_cuda_dlls", lambda: [])
+        monkeypatch.setattr(cfg_mod, "create_ort_session", _spy_create)
+        orig_init = rocr_utils.OrtInferSession.__init__
+
+        eng_gpu = ocr_mod._build_rapidocr_with_ort_gpu()
+        assert eng_gpu is not None
+        assert len(created_paths) == 3
+        assert any("det" in p.lower() for p in created_paths)
+        assert any("rec" in p.lower() for p in created_paths)
+        assert rocr_utils.OrtInferSession.__init__ is orig_init
+
+        # 2. On DirectML / CPU-only, RapidOCR stays on standard CPU path (zero DirectML dynamic-shape stalls)
+        created_paths.clear()
+        monkeypatch.setattr(cfg_mod, "get_ort_providers", lambda: ["DmlExecutionProvider", "CPUExecutionProvider"])
+        eng_dml = ocr_mod._build_rapidocr_with_ort_gpu()
+        assert eng_dml is not None
+        assert created_paths == []
+
+        # 3. GPU init exception safely falls back to CPU RapidOCR and restores OrtInferSession.__init__
+        monkeypatch.setattr(cfg_mod, "get_ort_providers", lambda: ["CUDAExecutionProvider", "CPUExecutionProvider"])
+        monkeypatch.setattr(cfg_mod, "create_ort_session", lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("CUDA OOM")))
+        eng_fb = ocr_mod._build_rapidocr_with_ort_gpu()
+        assert eng_fb is not None
+        assert rocr_utils.OrtInferSession.__init__ is orig_init

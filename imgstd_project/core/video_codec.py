@@ -498,7 +498,11 @@ class VideoEncoder:
                         else:
                             kf_frame = frame
                         _tvs0 = time.perf_counter()
-                        v_code, enc_metrics = self._v04_encoder.encode(kf_frame, include_residuals=False)
+                        v_code, enc_metrics = self._v04_encoder.encode(
+                            kf_frame,
+                            include_residuals=False,
+                            skip_scene_caption=is_refresh_kf,
+                        )
                         if not is_refresh_kf:
                             scene_open_conf = float(enc_metrics.get("scene_confidence", 0.0))
                         insp = inspect_imgstd(v_code)

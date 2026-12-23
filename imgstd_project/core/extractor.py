@@ -117,9 +117,9 @@ _CACHED_YOLO_MODEL = None
 
 class OpenCVDNNYoloSeg:
     """
-    Ultra-fast ONNX runner for YOLO11-seg models (prefers ORT CPUExecutionProvider,
-    falls back to OpenCV DNN). Operates in ~80-110ms on CPU with zero PyTorch /
-    Ultralytics dependencies, using aspect-ratio preserving letterboxing.
+    Ultra-fast ONNX runner for YOLO11-seg models via `create_ort_session()` (uses
+    CUDA / DirectML / ROCm GPU when available, falling back to ORT CPU and OpenCV DNN).
+    Zero PyTorch / Ultralytics dependencies, using aspect-ratio preserving letterboxing.
     """
     def __init__(self, onnx_path: str = "yolo11n-seg.onnx"):
         self._ort_session = None

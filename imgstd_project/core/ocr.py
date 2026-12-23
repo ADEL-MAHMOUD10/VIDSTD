@@ -25,13 +25,49 @@ class TextDescriptor:
 _CACHED_OCR_ENGINE = None
 
 
+def _build_rapidocr_with_ort_gpu():
+    """
+    Initializes RapidOCR with GPU-accelerated ONNX Runtime sessions (`CUDAExecutionProvider`
+    or `ROCMExecutionProvider`) via `create_ort_session()` when available, avoiding RapidOCR's
+    broken `UpdateParameters` `KeyError` and slow `EXHAUSTIVE` cuDNN search.
+    Falls back cleanly to standard CPU `RapidOCR()` on DirectML (where dynamic OCR shapes stall),
+    CPU-only hosts, or if any GPU session initialization fails.
+    """
+    from rapidocr_onnxruntime import RapidOCR
+    from .config import get_ort_providers, create_ort_session, preload_cuda_dlls
+
+    provs = get_ort_providers()
+    gpu_ep = next((p for p in provs if p in ("CUDAExecutionProvider", "ROCMExecutionProvider")), None)
+    if gpu_ep is None:
+        return RapidOCR()
+
+    if gpu_ep == "CUDAExecutionProvider":
+        preload_cuda_dlls()
+
+    try:
+        from rapidocr_onnxruntime import utils as rocr_utils
+        orig_init = rocr_utils.OrtInferSession.__init__
+
+        def _gpu_ort_init(self, config):
+            self._verify_model(config["model_path"])
+            self.session = create_ort_session(str(config["model_path"]))
+
+        rocr_utils.OrtInferSession.__init__ = _gpu_ort_init
+        try:
+            return RapidOCR()
+        finally:
+            rocr_utils.OrtInferSession.__init__ = orig_init
+    except Exception as exc:
+        logger.warning("RapidOCR GPU session init failed (%s); falling back to CPU RapidOCR.", exc)
+        return RapidOCR()
+
+
 def get_ocr_engine() -> Any:
-    """Lazy singleton loader for RapidOCR engine with ONNX Runtime."""
+    """Lazy singleton loader for RapidOCR engine with automatic CUDA/ROCm GPU acceleration."""
     global _CACHED_OCR_ENGINE
     if _CACHED_OCR_ENGINE is None:
         try:
-            from rapidocr_onnxruntime import RapidOCR
-            _CACHED_OCR_ENGINE = RapidOCR()
+            _CACHED_OCR_ENGINE = _build_rapidocr_with_ort_gpu()
         except Exception as exc:
             logger.warning("RapidOCR failed to initialize (%s); OCR [TXT] layer disabled.", exc)
             _CACHED_OCR_ENGINE = None

@@ -91,7 +91,8 @@ class IMGSTDEncoder:
     def encode(
         self,
         input_source: Union[str, np.ndarray],
-        include_residuals: bool = True
+        include_residuals: bool = True,
+        skip_scene_caption: bool = False,
     ) -> Tuple[str, Dict[str, Any]]:
         """
         Executes the V03/V04 encoding pipeline.
@@ -180,7 +181,7 @@ class IMGSTDEncoder:
         # 8b. Keyframe Micro-VLM / MobileCLIP2 Scene & Region Captioning (V04)
         scene_desc = ""
         precomputed_clip = None
-        if self.version == "V04":
+        if self.version == "V04" and not skip_scene_caption:
             try:
                 if not self.enable_smolvlm2 and max(h, w) >= 200 and c in (1, 3, 4):
                     from .scene_clip import get_mobileclip_analyzer
