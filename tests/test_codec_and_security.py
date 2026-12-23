@@ -1969,3 +1969,148 @@ class TestSecurityReviewHardening:
         assert res["segments"][1]["text"] == "On my signal, be ready."
         assert res["segments"][1]["start_time_sec"] == 238.9
         assert res["segments"][1]["end_time_sec"] == 242.3
+
+    def test_universal_ffmpeg_hwaccel_candidates_and_proxy_keyframe_pipeline(self, monkeypatch, tmp_path):
+        import cv2
+        import numpy as np
+        from imgstd_project.core import media_io as mio_mod
+        from imgstd_project.core.video_tracker import TemporalObjectTracker
+
+        # 1. Proxy dimensions preserve aspect ratio & even bounds
+        assert mio_mod.compute_proxy_dimensions(1920, 1080, 640) == (640, 360, True)
+        assert mio_mod.compute_proxy_dimensions(1920, 816, 640) == (640, 272, True)
+        assert mio_mod.compute_proxy_dimensions(480, 360, 640) == (480, 360, False)
+        assert mio_mod.compute_proxy_dimensions(1920, 1080, 0) == (1920, 1080, False)
+
+        # 2. Candidate ordering across every major OS / GPU / CPU hardware profile
+        nv_win = mio_mod.build_ffmpeg_hwaccel_candidates(
+            platform_name="win32",
+            gpu_info={"detected": True, "vendor": "nvidia", "name": "Test NVIDIA GPU"},
+            orig_w=1920, orig_h=1080, proxy_w=640, proxy_h=360, probe_step=4,
+            codec_fourcc="avc1", cpu_cores=12, override="auto",
+        )
+        assert [c["name"] for c in nv_win] == ["cuda+scale_cuda", "cuda", "cpu"]
+        assert "scale_cuda=w=640:h=360" in (nv_win[0]["vf"] or "")
+        assert "select=not(mod(n\\,4))" in (nv_win[0]["vf"] or "")
+
+        mac = mio_mod.build_ffmpeg_hwaccel_candidates(
+            platform_name="darwin",
+            gpu_info={"detected": False, "vendor": None, "name": None},
+            orig_w=1920, orig_h=1080, proxy_w=640, proxy_h=360, probe_step=4,
+            override="auto",
+        )
+        assert [c["name"] for c in mac] == ["videotoolbox", "cpu"]
+
+        lin_amd = mio_mod.build_ffmpeg_hwaccel_candidates(
+            platform_name="linux",
+            gpu_info={"detected": True, "vendor": "amd", "name": "AMD GPU"},
+            orig_w=1920, orig_h=1080, proxy_w=640, proxy_h=360, probe_step=4,
+            override="auto", vaapi_device_exists=True,
+        )
+        assert [c["name"] for c in lin_amd] == ["vaapi+scale_vaapi", "vaapi", "qsv", "cpu"]
+
+        # Windows AMD/Intel iGPU on <=1080p H.264 with >4-core CPU skips slow D3D11 readback
+        win_igpu_1080_h264 = mio_mod.build_ffmpeg_hwaccel_candidates(
+            platform_name="win32",
+            gpu_info={"detected": True, "vendor": "amd", "name": "AMD Radeon Graphics"},
+            orig_w=1920, orig_h=1080, proxy_w=640, proxy_h=360, probe_step=4,
+            codec_fourcc="avc1", cpu_cores=12, override="auto",
+        )
+        assert [c["name"] for c in win_igpu_1080_h264] == ["cpu"]
+
+        # Windows AMD/Intel iGPU on 4K or HEVC or weak <=4-core CPU uses d3d11va -> dxva2 -> cpu
+        win_igpu_4k_hevc = mio_mod.build_ffmpeg_hwaccel_candidates(
+            platform_name="win32",
+            gpu_info={"detected": True, "vendor": "intel", "name": "Intel UHD"},
+            orig_w=3840, orig_h=2160, proxy_w=640, proxy_h=360, probe_step=4,
+            codec_fourcc="hevc", cpu_cores=8, override="auto",
+        )
+        assert [c["name"] for c in win_igpu_4k_hevc] == ["d3d11va", "d3d11va-plain", "dxva2", "cpu"]
+
+        win_weak_cpu = mio_mod.build_ffmpeg_hwaccel_candidates(
+            platform_name="win32",
+            gpu_info={"detected": False, "vendor": None, "name": None},
+            orig_w=1920, orig_h=1080, proxy_w=640, proxy_h=360, probe_step=4,
+            codec_fourcc="avc1", cpu_cores=4, override="auto",
+        )
+        assert win_weak_cpu[0]["name"] == "d3d11va" and win_weak_cpu[-1]["name"] == "cpu"
+
+        # Explicit CPU-only override always returns CPU directly
+        cpu_only = mio_mod.build_ffmpeg_hwaccel_candidates(
+            platform_name="win32",
+            gpu_info={"detected": True, "vendor": "nvidia", "name": "Test GPU"},
+            orig_w=1920, orig_h=1080, proxy_w=640, proxy_h=360, probe_step=4,
+            override="none",
+        )
+        assert [c["name"] for c in cpu_only] == ["cpu"]
+
+        # 3. Hardware probe failure automatically falls back to CPU cleanly
+        probed = []
+        monkeypatch.setattr(
+            mio_mod,
+            "_probe_ffmpeg_candidate",
+            lambda _exe, _vp, cand, timeout_sec=8.0: (probed.append(cand["name"]) or False),
+        )
+        from imgstd_project.core import config as cfg_mod
+        monkeypatch.setattr(
+            cfg_mod,
+            "detect_gpu_info",
+            lambda refresh=False: {"detected": True, "vendor": "nvidia", "name": "Mock GPU"},
+        )
+        monkeypatch.delenv("IMGSTD_FFMPEG_HWACCEL", raising=False)
+        monkeypatch.delenv("IMGSTD_ORT_CPU_ONLY", raising=False)
+        chosen = mio_mod.select_ffmpeg_decode_strategy(
+            "ffmpeg", "fake.mp4", 1920, 1080, 640, 360, probe_step=4, codec_fourcc="avc1"
+        )
+        assert probed == ["cuda+scale_cuda", "cuda"]
+        assert chosen["name"] == "cpu"
+
+        # 4. TemporalObjectTracker.propagate_pframe preserves original 1920x1080 coords on 640x360 proxy frames
+        tracker = TemporalObjectTracker(fps=24.0)
+        tracker.start_new_scene(0, context="Test")
+        tracker.register_keyframe(
+            frame_idx=0,
+            regions=[{
+                "kind": "OBJ", "class_id": "0001", "class_name": "Person (Human)",
+                "confidence": 0.9, "bbox": [900, 420, 120, 240],
+                "dominant_color_rgb": [220, 40, 40], "role": "PRIMARY", "coverage_pct": 2.0,
+            }],
+            texts=[],
+            scene_summary="Test",
+            frame_width=1920,
+        )
+        p0 = np.full((360, 640, 3), 20, dtype=np.uint8)
+        p0[140:220, 300:340] = (220, 40, 40)
+        p1 = np.full((360, 640, 3), 20, dtype=np.uint8)
+        p1[140:220, 306:346] = (220, 40, 40)  # shifted +6px on 640-wide proxy == +18px on 1920-wide original
+        tracker.propagate_pframe(12, p1, p0, mad=5.0, orig_size=(1920, 1080))
+        new_x, new_y, bw, bh = tracker.tracks[0].current_box
+        assert (bw, bh) == (120, 240)
+        assert 905 <= new_x <= 930 and 405 <= new_y <= 435
+
+        # 5. Live end-to-end 1280x720 video proxy scan + 1280x720 KeyframeFetcher check
+        hd_vid = tmp_path / "hd_proxy_test.avi"
+        vw = cv2.VideoWriter(str(hd_vid), cv2.VideoWriter_fourcc(*"MJPG"), 24.0, (1280, 720))
+        assert vw.isOpened()
+        for idx in range(48):
+            color = (30, 60, 200) if idx < 24 else (200, 180, 40)
+            vw.write(np.full((720, 1280, 3), color, dtype=np.uint8))
+        vw.release()
+
+        stream = mio_mod.FastMediaReader.stream_video(
+            str(hd_vid), target_fps=2.0, extract_audio=False, adaptive_sampling=True, proxy_max_dim=640
+        )
+        assert stream["width"] == 1280 and stream["height"] == 720
+        assert stream["is_proxy_stream"] is True
+        assert (stream["proxy_width"], stream["proxy_height"]) == (640, 360)
+        yielded = list(stream["generator"]())
+        assert len(yielded) >= 2
+        assert yielded[0][0] == 0
+        assert yielded[0][1].shape == (360, 640, 3)
+
+        fetcher = mio_mod.KeyframeFetcher(str(hd_vid), fps=24.0, orig_w=1280, orig_h=720)
+        try:
+            full_kf = fetcher.fetch(0, fallback=yielded[0][1])
+            assert full_kf.shape == (720, 1280, 3)
+        finally:
+            fetcher.close()

@@ -226,6 +226,8 @@ def cmd_vid_encode(args):
     print(f"[+] Video encoding finished in {metrics['encode_time_ms']} ms")
     print(f"    - Saved to:          {output_path}")
     print(f"    - Processed On:      {metrics.get('execution_summary', 'CPU (CPUExecutionProvider)')}")
+    if metrics.get("decode_backend"):
+        print(f"    - Video Decode:      {metrics.get('decode_backend')}")
     print(f"    - Scene Model:       {metrics.get('scene_model')} (SmolVLM2: {'ON' if metrics.get('smolvlm2_enabled') else 'OFF'})")
     print(f"    - Mode:              {'SEMANTIC_REF (Lightweight AI Reference)' if sem_only else 'LOSSLESS (Bit-Exact)'}")
     print(f"    - Total Frames:      {metrics['total_frames']} ({metrics['duration_sec']}s @ {metrics['fps']} FPS)")

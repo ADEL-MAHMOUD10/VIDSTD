@@ -23,7 +23,13 @@ logger = logging.getLogger("imgstd.video")
 from .verifier import IntegrityVerifier
 from .fast_b85 import b85encode, b85decode
 from .video_tracker import SceneCutDetector, TemporalObjectTracker
-from .media_io import FastMediaReader, FastMediaWriter, FastMediaStreamWriter
+from .media_io import (
+    FastMediaReader,
+    FastMediaWriter,
+    FastMediaStreamWriter,
+    KeyframeFetcher,
+    DEFAULT_PROXY_MAX_DIM,
+)
 from .ego_motion import CameraEgoMotionTracker
 from .vlm_captioner import get_vlm_captioner, SmolVLM2Captioner
 from .scene_clip import get_mobileclip_analyzer
@@ -82,13 +88,25 @@ class VideoEncoder:
         self._v02_encoder = IMGSTDEncoder(version="V02", compression_level=1)
 
     def _prepare_frame_stream(self, video_input: Union[str, List[np.ndarray], np.ndarray]) -> Dict[str, Any]:
-        """Loads video stream via OpenCV + ffmpeg with O(1) constant memory consumption."""
+        """Loads video stream via hardware-accelerated ffmpeg / OpenCV with O(1) constant memory."""
+        proxy_dim: Optional[int] = None
+        if self.semantic_only:
+            env_proxy = os.environ.get("IMGSTD_PROXY_MAX_DIM", "").strip()
+            if env_proxy:
+                try:
+                    val = int(env_proxy)
+                    proxy_dim = val if val > 0 else None
+                except ValueError:
+                    proxy_dim = DEFAULT_PROXY_MAX_DIM
+            else:
+                proxy_dim = DEFAULT_PROXY_MAX_DIM
         return FastMediaReader.stream_video(
             video_input,
             target_fps=self.sample_fps if self.semantic_only else None,
             max_frames=self.max_frames,
             extract_audio=not self.semantic_only,
             adaptive_sampling=(self.semantic_only and self.adaptive_sampling),
+            proxy_max_dim=proxy_dim,
         )
 
     def _close_gop(
@@ -195,7 +213,21 @@ class VideoEncoder:
 
         from .config import get_active_ort_provider
         ort_ep = get_active_ort_provider()
-        print(f"[*] Stream initialized: {w}x{h} @ {fps:.3f} FPS | Audio: {audio_display} | ORT: {ort_ep}{mode_tag}", flush=True)
+        decode_backend = str(media_info.get("backend") or "cv2+ffmpeg")
+        print(
+            f"[*] Stream initialized: {w}x{h} @ {fps:.3f} FPS | Audio: {audio_display} "
+            f"| Decode: {decode_backend} | ORT: {ort_ep}{mode_tag}",
+            flush=True,
+        )
+
+        keyframe_fetcher: Optional[KeyframeFetcher] = None
+        if (
+            self.semantic_only
+            and media_info.get("is_proxy_stream")
+            and isinstance(video_input, str)
+            and os.path.exists(video_input)
+        ):
+            keyframe_fetcher = KeyframeFetcher(video_input, fps=fps, orig_w=w, orig_h=h)
 
         tmp_gop_path: Optional[str] = f"{output_path}.gop.tmp" if (output_path and not self.semantic_only) else None
         tmp_gop_file = open(tmp_gop_path, "wb") if tmp_gop_path else None
@@ -386,7 +418,12 @@ class VideoEncoder:
                 if self.semantic_only:
                     if f_idx == 0 or is_scene_cut:
                         i_frame_count += 1
-                        v_code, enc_metrics = self._v04_encoder.encode(frame, include_residuals=False)
+                        kf_frame = (
+                            keyframe_fetcher.fetch(f_idx, fallback=frame)
+                            if keyframe_fetcher is not None
+                            else frame
+                        )
+                        v_code, enc_metrics = self._v04_encoder.encode(kf_frame, include_residuals=False)
                         scene_open_conf = float(enc_metrics.get("scene_confidence", 0.0))
                         insp = inspect_imgstd(v_code)
                         tracker.register_keyframe(
@@ -398,7 +435,7 @@ class VideoEncoder:
                         )
                     else:
                         p_frame_count += 1
-                        tracker.propagate_pframe(f_idx, frame, prev_frame, mad=mad)
+                        tracker.propagate_pframe(f_idx, frame, prev_frame, mad=mad, orig_size=(w, h))
 
                     prev_frame = frame
                     continue
@@ -694,6 +731,11 @@ class VideoEncoder:
                 full_vidstd_stream = "".join(parts)
                 output_size_bytes = len(full_vidstd_stream.encode("utf-8"))
         finally:
+            if keyframe_fetcher is not None:
+                try:
+                    keyframe_fetcher.close()
+                except Exception:
+                    pass
             if tmp_gop_file is not None:
                 try:
                     tmp_gop_file.close()
@@ -737,6 +779,7 @@ class VideoEncoder:
             "smolvlm2_enabled": self.enable_smolvlm2,
             "execution_device": exec_info["device"],
             "execution_summary": exec_info["display"],
+            "decode_backend": decode_backend,
             "ort_provider": exec_info["provider"],
             "gpu_detected": exec_info["gpu_detected"],
             "gpu_name": exec_info["gpu_name"],

@@ -396,11 +396,14 @@ class TemporalObjectTracker:
         frame_idx: int,
         curr_frame: np.ndarray,
         prev_frame: np.ndarray,
-        mad: float
+        mad: float,
+        orig_size: Optional[Tuple[int, int]] = None,
     ) -> str:
         """
         Propagates active object bounding boxes on intermediate P-Frames without running neural models.
         Uses fast template matching / centroid optical flow displacement.
+        When `orig_size=(orig_w, orig_h)` is supplied, maps boxes from original video coordinates
+        onto downscaled proxy frames without coordinate drift.
         
         Returns:
             sem_delta string: e.g. "TRK:001->BOX:128,500,90,260"
@@ -424,6 +427,11 @@ class TemporalObjectTracker:
             return ""
 
         h, w = curr_frame.shape[:2]
+        if orig_size is not None and orig_size[0] > 0 and orig_size[1] > 0:
+            orig_w, orig_h = int(orig_size[0]), int(orig_size[1])
+        else:
+            orig_w, orig_h = w, h
+
         # Downscale large HD/4K frames once per P-frame so matchTemplate runs in <1ms instead of ~45ms
         track_scale = min(1.0, 320.0 / float(max(h, w))) if max(h, w) > 480 else 1.0
         if track_scale < 1.0:
@@ -434,7 +442,10 @@ class TemporalObjectTracker:
         else:
             tw, th = w, h
             curr_t, prev_t = curr_frame, prev_frame
-        win_pad_t = max(4, int(round(20 * track_scale)))
+
+        scale_x = float(tw) / float(max(1, orig_w))
+        scale_y = float(th) / float(max(1, orig_h))
+        win_pad_t = max(4, int(round(20 * min(scale_x, scale_y))))
 
         for trk in self.tracks:
             # Only propagate active, moving OBJ tracks (not closed or static structures)
@@ -452,11 +463,11 @@ class TemporalObjectTracker:
                 trk.last_time_sec = curr_time
                 continue
 
-            # Map template & search window into fast proxy coordinates
-            x1 = max(0, int(round(bx * track_scale)))
-            y1 = max(0, int(round(by * track_scale)))
-            x2 = min(tw, max(x1 + 3, int(round((bx + bw) * track_scale))))
-            y2 = min(th, max(y1 + 3, int(round((by + bh) * track_scale))))
+            # Map template & search window from original video coordinates into fast proxy coordinates
+            x1 = max(0, int(round(bx * scale_x)))
+            y1 = max(0, int(round(by * scale_y)))
+            x2 = min(tw, max(x1 + 3, int(round((bx + bw) * scale_x))))
+            y2 = min(th, max(y1 + 3, int(round((by + bh) * scale_y))))
             tmpl = prev_t[y1:y2, x1:x2]
 
             sy1, sy2 = max(0, y1 - win_pad_t), min(th, y2 + win_pad_t)
@@ -467,8 +478,8 @@ class TemporalObjectTracker:
                 res = cv2.matchTemplate(search_area, tmpl, cv2.TM_SQDIFF_NORMED)
                 min_val, _, min_loc, _ = cv2.minMaxLoc(res)
                 if min_val < 0.25:
-                    new_x = max(0, min(w - bw, int(round((sx1 + min_loc[0]) / track_scale))))
-                    new_y = max(0, min(h - bh, int(round((sy1 + min_loc[1]) / track_scale))))
+                    new_x = max(0, min(orig_w - bw, int(round((sx1 + min_loc[0]) / scale_x))))
+                    new_y = max(0, min(orig_h - bh, int(round((sy1 + min_loc[1]) / scale_y))))
                     new_box = (new_x, new_y, bw, bh)
                     trk.current_box = new_box
                     trk.end_box = new_box
