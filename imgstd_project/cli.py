@@ -489,6 +489,10 @@ def cmd_setup(args):
 
     print("\n[+] Setup complete! All required weights are ready locally:")
     print(f"    - Weights Folder:   {base_res['weights_root']}")
+    if gpu_ort_res:
+        g_prov = gpu_ort_res.get("provider") or gpu_ort_res.get("package") or gpu_ort_res.get("status")
+        g_extra = f" ({gpu_ort_res['cuda_runtime']})" if gpu_ort_res.get("cuda_runtime") else (f" (fallback: {gpu_ort_res['fallback']})" if gpu_ort_res.get("fallback") else "")
+        print(f"    - GPU Runtime:      {gpu_ort_res.get('status')} -> {g_prov}{g_extra}")
     if base_res.get("onnx_bundle_sha256"):
         print(f"    - ONNX Bundle:      {base_res['onnx_bundle_sha256']}")
     print(f"    - YOLO11n-seg:      {base_res['yolo11n-seg']}")

@@ -505,6 +505,8 @@ ONNX_RELEASE_BUNDLE_URL = os.environ.get("IMGSTD_ONNX_RELEASE_URL") or _default_
 _ORT_GPU_DISABLED = False
 _GPU_INFO_CACHE: Optional[Dict[str, Any]] = None
 _BOUND_ORT_PROVIDERS: List[str] = []
+_CUDA_DLL_PRELOADED = False
+_CUDA_DLL_DIR_HANDLES: List[Any] = []
 _GPU_ORT_PROVIDERS = {
     "CUDAExecutionProvider",
     "DmlExecutionProvider",
@@ -512,6 +514,94 @@ _GPU_ORT_PROVIDERS = {
     "CoreMLExecutionProvider",
     "TensorrtExecutionProvider",
 }
+
+# Unified CUDA 12 + cuDNN 9 PyPI runtime wheels shared by BOTH `onnxruntime-gpu<1.24`
+# AND `ctranslate2` (`faster-whisper`) so NVIDIA hosts need zero manual CUDA Toolkit install.
+CUDA12_RUNTIME_PACKAGES = [
+    "nvidia-cuda-runtime-cu12>=12.4,<13",
+    "nvidia-cublas-cu12>=12.4,<=12.9.2.10",
+    "nvidia-cudnn-cu12>=9.1,<10",
+    "nvidia-cufft-cu12>=11.2,<12",
+    "nvidia-curand-cu12>=10.3,<11",
+    "nvidia-nvjitlink-cu12>=12.4,<13",
+]
+
+
+def preload_cuda_dlls() -> List[str]:
+    """
+    Registers PyPI-installed `nvidia/*/bin` (Windows) and `nvidia/*/lib` (Linux) directories
+    for DLL/SO resolution and calls `onnxruntime.preload_dlls()` when available.
+    Powers BOTH `onnxruntime-gpu` (CUDAExecutionProvider) and `ctranslate2` (`faster-whisper` CUDA)
+    without requiring a system-wide NVIDIA CUDA Toolkit installation.
+    """
+    global _CUDA_DLL_PRELOADED
+    import site
+    import sys
+
+    added_dirs: List[str] = []
+    if _CUDA_DLL_PRELOADED:
+        return added_dirs
+    _CUDA_DLL_PRELOADED = True
+
+    site_roots: List[str] = []
+    try:
+        site_roots.extend(site.getsitepackages())
+    except Exception:
+        pass
+    try:
+        u_site = site.getusersitepackages()
+        if u_site:
+            site_roots.append(u_site)
+    except Exception:
+        pass
+    site_roots.append(os.path.join(sys.prefix, "Lib", "site-packages"))
+
+    seen_roots = set()
+    sub_leaf = "bin" if sys.platform == "win32" else "lib"
+    cur_path = os.environ.get("PATH", "")
+    path_parts = [p for p in cur_path.split(os.pathsep) if p] if cur_path else []
+    path_set = {os.path.normcase(os.path.abspath(p)) for p in path_parts}
+
+    for root in site_roots:
+        if not root:
+            continue
+        nv_root = os.path.abspath(os.path.join(root, "nvidia"))
+        norm_nv = os.path.normcase(nv_root)
+        if norm_nv in seen_roots or not os.path.isdir(nv_root):
+            continue
+        seen_roots.add(norm_nv)
+        try:
+            for pkg_name in sorted(os.listdir(nv_root)):
+                dll_dir = os.path.join(nv_root, pkg_name, sub_leaf)
+                if not os.path.isdir(dll_dir):
+                    continue
+                added_dirs.append(dll_dir)
+                if sys.platform == "win32" and hasattr(os, "add_dll_directory"):
+                    try:
+                        _CUDA_DLL_DIR_HANDLES.append(os.add_dll_directory(dll_dir))
+                    except OSError:
+                        pass
+                norm_d = os.path.normcase(os.path.abspath(dll_dir))
+                if norm_d not in path_set:
+                    path_parts.insert(0, dll_dir)
+                    path_set.add(norm_d)
+        except OSError:
+            pass
+
+    if added_dirs and sys.platform == "win32":
+        os.environ["PATH"] = os.pathsep.join(path_parts)
+
+    try:
+        if "onnxruntime" in sys.modules:
+            ort = sys.modules["onnxruntime"]
+        else:
+            import onnxruntime as ort
+        if hasattr(ort, "preload_dlls"):
+            ort.preload_dlls()
+    except Exception:
+        pass
+
+    return added_dirs
 
 
 def get_ort_providers() -> List[str]:
@@ -703,6 +793,7 @@ def _build_tiny_probe_onnx() -> bytes:
 def _cuda_provider_loads_cleanly() -> bool:
     """Checks if ONNXRuntime CUDAExecutionProvider actually loads without missing CUDA/cuDNN DLLs."""
     try:
+        preload_cuda_dlls()
         import onnxruntime as ort
         if hasattr(ort, "set_default_logger_severity"):
             try:
@@ -730,8 +821,13 @@ def _cuda_provider_loads_cleanly() -> bool:
 
 def install_gpu_ort_runtime(quiet: bool = False, vendor: Optional[str] = None) -> Dict[str, Any]:
     """
-    Replaces CPU-only `onnxruntime` with `onnxruntime-gpu` (NVIDIA) or `onnxruntime-directml`
-    (Windows AMD Radeon, or Windows NVIDIA fallback when CUDA/cuDNN DLLs are missing).
+    Configures GPU acceleration for ONNX Runtime AND `ctranslate2` (`faster-whisper`):
+    - **NVIDIA (Windows & Linux):** Installs CUDA-12-compatible `onnxruntime-gpu` (`1.23.x` for
+      Python 3.10–3.13) and, if system CUDA 12 / cuDNN 9 DLLs are missing, installs the PyPI
+      `nvidia-*-cu12` runtime wheels so ALL models (`YOLO`, `YOLO-World`, `MobileCLIP2`, `PANNs`,
+      `SmolVLM2`, AND `faster-whisper`) run natively on CUDA without a manual CUDA Toolkit install.
+      Falls back to `onnxruntime-directml` on Windows only if CUDA still cannot initialize.
+    - **AMD (Windows):** Installs `onnxruntime-directml` cleanly (removing any conflicting CPU `onnxruntime`).
     Uses `importlib.metadata` (no DLL import) so Windows never locks `.dll` files before uninstall.
     """
     import importlib
@@ -749,96 +845,8 @@ def install_gpu_ort_runtime(quiet: bool = False, vendor: Optional[str] = None) -
         except md.PackageNotFoundError:
             return False
 
-    if "onnxruntime" in sys.modules:
-        try:
-            ort = sys.modules["onnxruntime"]
-            avail = set(ort.get_available_providers())
-            if target_vendor == "nvidia" and "CUDAExecutionProvider" in avail:
-                return {"status": "already_enabled", "provider": "CUDAExecutionProvider"}
-            if "DmlExecutionProvider" in avail or "ROCMExecutionProvider" in avail:
-                prov = "ROCMExecutionProvider" if "ROCMExecutionProvider" in avail else "DmlExecutionProvider"
-                return {"status": "already_enabled", "provider": prov}
-        except Exception:
-            pass
-        if sys.platform == "win32":
-            pkg_hint = "onnxruntime-directml" if target_vendor == "amd" else "onnxruntime-gpu"
-            return {
-                "status": "deferred_dll_locked",
-                "error": (
-                    f"onnxruntime DLL is already loaded in this Python process. "
-                    f"Switch cleanly in a fresh shell: uv pip uninstall onnxruntime && uv pip install {pkg_hint}"
-                ),
-            }
-    else:
-        if target_vendor == "nvidia" and _has_dist("onnxruntime-gpu"):
-            if sys.platform != "win32":
-                return {"status": "already_enabled", "provider": "CUDAExecutionProvider"}
-            # Probe in a child process (keeps parent DLLs unlocked) so broken CUDA DLLs auto-switch to DirectML
-            probe_res = subprocess.run(
-                [
-                    sys.executable,
-                    "-c",
-                    "from imgstd_project.core.config import _cuda_provider_loads_cleanly; import sys; sys.exit(0 if _cuda_provider_loads_cleanly() else 1)",
-                ],
-                check=False,
-                capture_output=True,
-            )
-            if probe_res.returncode == 0:
-                return {"status": "already_enabled", "provider": "CUDAExecutionProvider"}
-            if not quiet:
-                print("[*] Installed `onnxruntime-gpu` is missing CUDA/cuDNN DLLs — switching to `onnxruntime-directml`...")
-            uv_exe = shutil.which("uv")
-            dml_pkg = "onnxruntime-directml>=1.18.0"
-            if uv_exe:
-                subprocess.run([uv_exe, "pip", "uninstall", "--python", sys.executable, "onnxruntime-gpu", "onnxruntime"], check=False, capture_output=quiet)
-                dml_res = subprocess.run([uv_exe, "pip", "install", "--python", sys.executable, dml_pkg], check=False, capture_output=quiet)
-            else:
-                subprocess.run([sys.executable, "-m", "pip", "uninstall", "-y", "onnxruntime-gpu", "onnxruntime"], check=False, capture_output=quiet)
-                dml_res = subprocess.run([sys.executable, "-m", "pip", "install", dml_pkg], check=False, capture_output=quiet)
-            if dml_res.returncode == 0:
-                importlib.invalidate_caches()
-                return {"status": "installed", "package": dml_pkg, "vendor": target_vendor, "fallback": "directml"}
-            return {"status": "failed", "error": f"Failed to switch broken onnxruntime-gpu to {dml_pkg} (exit {dml_res.returncode})"}
-        if _has_dist("onnxruntime-directml"):
-            return {"status": "already_enabled", "provider": "DmlExecutionProvider"}
-        if _has_dist("onnxruntime-rocm"):
-            return {"status": "already_enabled", "provider": "ROCMExecutionProvider"}
-
-    if target_vendor == "amd":
-        if sys.platform != "win32":
-            return {
-                "status": "manual_required",
-                "error": "AMD GPU on Linux requires ROCm ONNX Runtime (`onnxruntime-rocm` for your ROCm version).",
-            }
-        pkg = "onnxruntime-directml>=1.18.0"
-        label = "AMD GPU (DirectML)"
-    else:
-        pkg = "onnxruntime-gpu>=1.18.0"
-        label = "NVIDIA GPU (CUDA)"
-
-    uv_exe = shutil.which("uv")
-    if uv_exe:
-        uninst_cmd = [uv_exe, "pip", "uninstall", "--python", sys.executable, "onnxruntime", "onnxruntime-gpu", "onnxruntime-directml"]
-        inst_cmd = [uv_exe, "pip", "install", "--python", sys.executable, pkg]
-    else:
-        uninst_cmd = [sys.executable, "-m", "pip", "uninstall", "-y", "onnxruntime", "onnxruntime-gpu", "onnxruntime-directml"]
-        inst_cmd = [sys.executable, "-m", "pip", "install", pkg]
-
-    if not quiet:
-        print(f"[*] {label} detected — switching ONNX Runtime to `{pkg}`...")
-    subprocess.run(uninst_cmd, check=False, capture_output=quiet)
-    res = subprocess.run(inst_cmd, check=False, capture_output=quiet)
-    if res.returncode != 0:
-        return {
-            "status": "failed",
-            "error": f"{pkg} install exited with {res.returncode}",
-        }
-    importlib.invalidate_caches()
-
-    # On Windows, if CUDA/cuDNN system DLLs (e.g. cublasLt64_13.dll / cudnn) are missing,
-    # fall back automatically to onnxruntime-directml so the GPU still runs out of the box.
-    if target_vendor == "nvidia" and sys.platform == "win32":
-        check_res = subprocess.run(
+    def _probe_cuda_child() -> bool:
+        probe_res = subprocess.run(
             [
                 sys.executable,
                 "-c",
@@ -847,21 +855,113 @@ def install_gpu_ort_runtime(quiet: bool = False, vendor: Optional[str] = None) -
             check=False,
             capture_output=True,
         )
-        if check_res.returncode != 0:
-            if not quiet:
-                print("[*] CUDA/cuDNN DLLs not found on Windows — falling back to `onnxruntime-directml` for out-of-the-box GPU acceleration...")
-            dml_pkg = "onnxruntime-directml>=1.18.0"
-            if uv_exe:
-                subprocess.run([uv_exe, "pip", "uninstall", "--python", sys.executable, "onnxruntime-gpu"], check=False, capture_output=quiet)
-                dml_res = subprocess.run([uv_exe, "pip", "install", "--python", sys.executable, dml_pkg], check=False, capture_output=quiet)
-            else:
-                subprocess.run([sys.executable, "-m", "pip", "uninstall", "-y", "onnxruntime-gpu"], check=False, capture_output=quiet)
-                dml_res = subprocess.run([sys.executable, "-m", "pip", "install", dml_pkg], check=False, capture_output=quiet)
-            if dml_res.returncode == 0:
-                importlib.invalidate_caches()
-                return {"status": "installed", "package": dml_pkg, "vendor": target_vendor, "fallback": "directml"}
+        return probe_res.returncode == 0
 
-    return {"status": "installed", "package": pkg, "vendor": target_vendor}
+    if "onnxruntime" in sys.modules:
+        try:
+            ort = sys.modules["onnxruntime"]
+            avail = set(ort.get_available_providers())
+            if target_vendor == "nvidia" and "CUDAExecutionProvider" in avail:
+                return {"status": "already_enabled", "provider": "CUDAExecutionProvider"}
+            if target_vendor != "nvidia" and ("DmlExecutionProvider" in avail or "ROCMExecutionProvider" in avail):
+                prov = "ROCMExecutionProvider" if "ROCMExecutionProvider" in avail else "DmlExecutionProvider"
+                return {"status": "already_enabled", "provider": prov}
+        except Exception:
+            pass
+        if sys.platform == "win32":
+            pkg_hint = "onnxruntime-directml" if target_vendor == "amd" else "onnxruntime-gpu<1.24"
+            return {
+                "status": "deferred_dll_locked",
+                "error": (
+                    f"onnxruntime DLL is already loaded in this Python process. "
+                    f"Switch cleanly in a fresh shell: vidstd setup --gpu (installs {pkg_hint})"
+                ),
+            }
+    else:
+        has_cpu_ort = _has_dist("onnxruntime")
+        if target_vendor == "nvidia" and _has_dist("onnxruntime-gpu") and not has_cpu_ort:
+            if _probe_cuda_child():
+                return {"status": "already_enabled", "provider": "CUDAExecutionProvider"}
+        elif target_vendor == "amd" and _has_dist("onnxruntime-directml") and not has_cpu_ort:
+            return {"status": "already_enabled", "provider": "DmlExecutionProvider"}
+        elif target_vendor == "amd" and _has_dist("onnxruntime-rocm") and not has_cpu_ort:
+            return {"status": "already_enabled", "provider": "ROCMExecutionProvider"}
+
+    uv_exe = shutil.which("uv")
+
+    def _run_pip_uninstall(pkgs: List[str]) -> subprocess.CompletedProcess:
+        if uv_exe:
+            return subprocess.run([uv_exe, "pip", "uninstall", "--python", sys.executable, *pkgs], check=False, capture_output=quiet)
+        return subprocess.run([sys.executable, "-m", "pip", "uninstall", "-y", *pkgs], check=False, capture_output=quiet)
+
+    def _run_pip_install(pkgs: List[str]) -> subprocess.CompletedProcess:
+        if uv_exe:
+            return subprocess.run([uv_exe, "pip", "install", "--python", sys.executable, *pkgs], check=False, capture_output=quiet)
+        return subprocess.run([sys.executable, "-m", "pip", "install", *pkgs], check=False, capture_output=quiet)
+
+    if target_vendor == "amd":
+        if sys.platform != "win32":
+            return {
+                "status": "manual_required",
+                "error": "AMD GPU on Linux requires ROCm ONNX Runtime (`onnxruntime-rocm` for your ROCm version).",
+            }
+        pkg = "onnxruntime-directml>=1.18.0"
+        if not quiet:
+            print(f"[*] AMD GPU (DirectML) detected — switching ONNX Runtime to `{pkg}`...")
+        _run_pip_uninstall(["onnxruntime", "onnxruntime-gpu", "onnxruntime-directml"])
+        res = _run_pip_install([pkg])
+        if res.returncode != 0:
+            return {"status": "failed", "error": f"{pkg} install exited with {res.returncode}"}
+        importlib.invalidate_caches()
+        return {"status": "installed", "package": pkg, "vendor": target_vendor, "provider": "DmlExecutionProvider"}
+
+    # NVIDIA CUDA 12 unified path (powers ORT + SmolVLM2 + faster-whisper/ctranslate2)
+    ort_cuda_pkg = "onnxruntime-gpu>=1.20.0,<1.24.0" if sys.version_info < (3, 14) else "onnxruntime-gpu>=1.24.0,<1.27.0"
+    if not quiet:
+        print(f"[*] NVIDIA GPU detected — installing CUDA 12 ONNX Runtime (`{ort_cuda_pkg}`)...")
+    _run_pip_uninstall(["onnxruntime", "onnxruntime-gpu", "onnxruntime-directml"])
+    res = _run_pip_install([ort_cuda_pkg])
+    if res.returncode != 0:
+        return {"status": "failed", "error": f"{ort_cuda_pkg} install exited with {res.returncode}"}
+    importlib.invalidate_caches()
+
+    # 1. Check if system CUDA 12 + cuDNN 9 already works
+    if _probe_cuda_child():
+        return {"status": "installed", "package": ort_cuda_pkg, "vendor": target_vendor, "provider": "CUDAExecutionProvider"}
+
+    # 2. Auto-install PyPI CUDA 12 + cuDNN 9 runtime wheels (zero manual NVIDIA Toolkit needed!)
+    if not quiet:
+        print("[*] Installing PyPI CUDA 12 + cuDNN 9 runtime wheels (shared by ORT, SmolVLM2 & faster-whisper)...")
+    cu_res = _run_pip_install(CUDA12_RUNTIME_PACKAGES)
+    if cu_res.returncode == 0:
+        importlib.invalidate_caches()
+        if _probe_cuda_child():
+            return {
+                "status": "installed",
+                "package": ort_cuda_pkg,
+                "vendor": target_vendor,
+                "cuda_runtime": "pip_cu12",
+                "provider": "CUDAExecutionProvider",
+            }
+
+    # 3. Last-resort Windows fallback to DirectML only if CUDA still cannot initialize
+    if sys.platform == "win32":
+        if not quiet:
+            print("[*] CUDA 12 initialization failed on this driver — falling back to `onnxruntime-directml`...")
+        dml_pkg = "onnxruntime-directml>=1.18.0"
+        _run_pip_uninstall(["onnxruntime-gpu", "onnxruntime"])
+        dml_res = _run_pip_install([dml_pkg])
+        if dml_res.returncode == 0:
+            importlib.invalidate_caches()
+            return {
+                "status": "installed",
+                "package": dml_pkg,
+                "vendor": target_vendor,
+                "fallback": "directml",
+                "provider": "DmlExecutionProvider",
+            }
+
+    return {"status": "installed", "package": ort_cuda_pkg, "vendor": target_vendor, "provider": "CPUExecutionProvider"}
 
 
 _ORT_FALLBACK_WARNED = False
@@ -879,6 +979,7 @@ def get_active_ort_provider() -> str:
 def create_ort_session(model_path: str, sess_options: Any = None):
     """Creates an ONNXRuntime InferenceSession preferring GPU when available with visible CPU fallback."""
     import logging
+    preload_cuda_dlls()
     import onnxruntime as ort
 
     global _ORT_FALLBACK_WARNED, _LAST_ACTIVE_ORT_PROVIDER, _ORT_GPU_DISABLED

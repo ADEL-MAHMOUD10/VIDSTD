@@ -1064,9 +1064,9 @@ class TestSecurityReviewHardening:
         monkeypatch.setattr(subprocess, "run", fake_run)
         res = cfg_mod.install_gpu_ort_runtime(quiet=True, vendor="nvidia")
         assert res["status"] == "installed"
-        assert len(cmds) == (3 if sys.platform == "win32" else 2)
+        assert len(cmds) == 3
         assert "uninstall" in cmds[0] and "onnxruntime" in cmds[0]
-        assert "onnxruntime-gpu>=1.18.0" in cmds[1]
+        assert any(arg.startswith("onnxruntime-gpu>=") for arg in cmds[1])
 
         cmds.clear()
         res_amd = cfg_mod.install_gpu_ort_runtime(quiet=True, vendor="amd")
@@ -1842,6 +1842,58 @@ class TestSecurityReviewHardening:
             assert install_calls[1] == (["faster-whisper>=1.2.0"], True)
         finally:
             sys.modules.pop("faster_whisper", None)
+
+    def test_unified_cuda12_setup_and_zero_pytorch_whisper_cuda(self, monkeypatch, tmp_path):
+        import importlib.metadata as md
+        import site
+        import subprocess
+        import sys
+        import types
+        from imgstd_project.core import config as cfg_mod
+        from imgstd_project.core import transcript as trn_mod
+
+        # 1. preload_cuda_dlls discovers nvidia/*/bin directories cleanly
+        nv_bin = tmp_path / "site-packages" / "nvidia" / "cublas" / "bin"
+        nv_bin.mkdir(parents=True)
+        monkeypatch.setattr(cfg_mod, "_CUDA_DLL_PRELOADED", False)
+        monkeypatch.setattr(site, "getsitepackages", lambda: [str(tmp_path / "site-packages")])
+        monkeypatch.setattr(site, "getusersitepackages", lambda: "")
+        added = cfg_mod.preload_cuda_dlls()
+        if sys.platform == "win32":
+            assert any(str(nv_bin) in d for d in added)
+            assert str(nv_bin) in os.environ.get("PATH", "")
+
+        # 2. NVIDIA install_gpu_ort_runtime installs onnxruntime-gpu<1.24 + CUDA12_RUNTIME_PACKAGES when system CUDA is absent
+        monkeypatch.delitem(sys.modules, "onnxruntime", raising=False)
+        monkeypatch.setattr(md, "distribution", lambda name: (_ for _ in ()).throw(md.PackageNotFoundError(name)))
+        probe_calls = {"n": 0}
+        cmds = []
+
+        def fake_run(cmd, **kwargs):
+            cmds.append(list(cmd))
+            if any("_cuda_provider_loads_cleanly" in str(x) for x in cmd):
+                probe_calls["n"] += 1
+                # First probe fails (no system CUDA 12), second probe succeeds after CUDA12_RUNTIME_PACKAGES install
+                return subprocess.CompletedProcess(cmd, returncode=1 if probe_calls["n"] == 1 else 0)
+            return subprocess.CompletedProcess(cmd, returncode=0)
+
+        monkeypatch.setattr(subprocess, "run", fake_run)
+        res = cfg_mod.install_gpu_ort_runtime(quiet=True, vendor="nvidia")
+        assert res["status"] == "installed"
+        assert res["provider"] == "CUDAExecutionProvider"
+        assert res["cuda_runtime"] == "pip_cu12"
+        joined = "\n".join(" ".join(c) for c in cmds)
+        assert "onnxruntime-gpu>=1.20.0,<1.24.0" in joined
+        assert "nvidia-cublas-cu12>=12.4,<=12.9.2.10" in joined
+        assert "nvidia-cudnn-cu12>=9.1,<10" in joined
+
+        # 3. _detect_stt_compute_device detects ('cuda', 'float16') via ctranslate2 with zero PyTorch
+        fake_ct2 = types.ModuleType("ctranslate2")
+        fake_ct2.get_cuda_device_count = lambda: 1
+        monkeypatch.setitem(sys.modules, "ctranslate2", fake_ct2)
+        monkeypatch.setattr(cfg_mod, "detect_hardware_profile", lambda: {"has_cuda": False, "device": "cpu", "cpu_cores": 8})
+        monkeypatch.delenv("IMGSTD_ORT_CPU_ONLY", raising=False)
+        assert trn_mod._detect_stt_compute_device() == ("cuda", "float16")
 
     def test_stt_panns_guided_speech_windows_prevent_gap_collapse(self, monkeypatch, tmp_path):
         import sys

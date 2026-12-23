@@ -190,6 +190,30 @@ def _panns_detected_speech(pre_audio: Optional[Dict[str, Any]]) -> bool:
     return False
 
 
+def _detect_stt_compute_device() -> Tuple[str, str]:
+    """
+    Detects native NVIDIA CUDA support for `faster-whisper` (`CTranslate2`) WITHOUT PyTorch.
+    Preloads PyPI CUDA 12 DLLs first so `cublas64_12.dll` / `cudnn64_9.dll` are resolved cleanly.
+    """
+    from .config import detect_hardware_profile, preload_cuda_dlls
+
+    if os.environ.get("IMGSTD_ORT_CPU_ONLY", "").strip().lower() in ("1", "true", "yes"):
+        return "cpu", "int8"
+
+    preload_cuda_dlls()
+    try:
+        import ctranslate2
+        if int(ctranslate2.get_cuda_device_count()) > 0:
+            return "cuda", "float16"
+    except Exception:
+        pass
+
+    hw = detect_hardware_profile()
+    if hw.get("has_cuda"):
+        return "cuda", "float16"
+    return "cpu", "int8"
+
+
 def ensure_stt_model_ready(
     model_size: str = "tiny",
     auto_install_deps: bool = True,
@@ -236,9 +260,7 @@ def ensure_stt_model_ready(
 
     os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
 
-    hw = detect_hardware_profile()
-    device = "cuda" if hw.get("has_cuda") else "cpu"
-    compute_type = "float16" if device == "cuda" else "int8"
+    device, compute_type = _detect_stt_compute_device()
     dl_root = os.path.join(get_weights_root(), "faster_whisper")
     os.makedirs(dl_root, exist_ok=True)
     cache_key = (model_size, device, compute_type)
@@ -260,6 +282,8 @@ def ensure_stt_model_ready(
     return {
         "model_id": f"faster-whisper-{model_size}",
         "status": f"ready ({device}/{compute_type})",
+        "device": device,
+        "compute_type": compute_type,
         "path": dl_root,
     }
 
@@ -325,12 +349,9 @@ def transcribe_audio_faster_whisper(
     window directly with `vad_filter=False` so loud music/action audio cannot drop
     dialogue or cause cross-gap timestamp collapse.
     """
-    from .config import detect_hardware_profile
-
-    ensure_stt_model_ready(model_size=model_size, auto_install_deps=auto_install_deps, quiet=quiet)
-    hw = detect_hardware_profile()
-    device = "cuda" if hw.get("has_cuda") else "cpu"
-    compute_type = "float16" if device == "cuda" else "int8"
+    ready = ensure_stt_model_ready(model_size=model_size, auto_install_deps=auto_install_deps, quiet=quiet)
+    device = ready.get("device", "cpu")
+    compute_type = ready.get("compute_type", "int8")
     model = _WHISPER_MODEL_CACHE.get((model_size, device, compute_type)) or _WHISPER_MODEL_CACHE[(model_size, "cpu", "int8")]
 
     from .audio_panns import extract_audio_pcm_ffmpeg
