@@ -54,10 +54,14 @@ def _build_vf_chain(
     proxy_h: int,
     need_scale: bool,
     hw_mode: Optional[str] = None,
+    probe_fps: Optional[float] = None,
 ) -> Optional[str]:
     parts: List[str] = []
     if probe_step > 1:
-        parts.append(f"select=not(mod(n\\,{probe_step}))")
+        if probe_fps is not None and probe_fps > 0:
+            parts.append(f"fps={probe_fps:.6f}")
+        else:
+            parts.append(f"select=not(mod(n\\,{probe_step}))")
 
     if hw_mode == "cuda+scale_cuda":
         parts.append(f"scale_cuda=w={proxy_w}:h={proxy_h}:interp_algo=bilinear:format=nv12")
@@ -91,6 +95,8 @@ def build_ffmpeg_hwaccel_candidates(
     cpu_cores: Optional[int] = None,
     override: Optional[str] = None,
     vaapi_device_exists: Optional[bool] = None,
+    src_fps: Optional[float] = None,
+    skip_noref: Optional[bool] = None,
 ) -> List[Dict[str, Any]]:
     """
     Builds a hardware- and OS-aware ordered list of `ffmpeg` decode pipelines:
@@ -101,6 +107,9 @@ def build_ffmpeg_hwaccel_candidates(
           * 4K / >1080p, HEVC/AV1/VP9, or <=4-core CPU: `d3d11va` -> `dxva2` -> CPU
           * <=1080p H.264 on >4-core CPU: multi-threaded CPU (`-threads 0`) first (avoids D3D11 readback overhead)
       - CPU-only / headless / override=none: multi-threaded CPU (`-threads 0`) directly
+    When `probe_step > 1` and `src_fps` is provided (default for `vid-ref`), injects `-skip_frame noref`
+    with PTS-accurate `fps=<src_fps/probe_step>` so non-reference B-frames (50-70% of typical movies)
+    are skipped before decoding on every GPU and CPU.
     """
     plat = (platform_name or sys.platform).lower()
     ginfo = gpu_info if gpu_info is not None else {}
@@ -109,6 +118,17 @@ def build_ffmpeg_hwaccel_candidates(
     cores = int(cpu_cores if cpu_cores is not None else (os.cpu_count() or 4))
     fourcc = (codec_fourcc or "").strip().lower()
     need_scale = (proxy_w > 0 and proxy_h > 0 and (proxy_w != orig_w or proxy_h != orig_h))
+
+    if probe_step > 1 and src_fps and src_fps > 0:
+        if skip_noref is not None:
+            use_noref = bool(skip_noref)
+        else:
+            use_noref = os.environ.get("IMGSTD_FFMPEG_SKIP_NOREF", "1").strip().lower() not in (
+                "0", "false", "no", "off"
+            )
+    else:
+        use_noref = False
+    probe_fps = (float(src_fps) / float(probe_step)) if use_noref else None
 
     if override is None:
         env_ovr = os.environ.get("IMGSTD_FFMPEG_HWACCEL", "").strip().lower()
@@ -122,11 +142,19 @@ def build_ffmpeg_hwaccel_candidates(
         override = str(override).strip().lower()
 
     def _mk(name: str, label: str, input_args: List[str], vf_mode: Optional[str], is_gpu: bool) -> Dict[str, Any]:
+        in_args = list(input_args)
+        lbl = label
+        if use_noref:
+            in_args = ["-skip_frame", "noref"] + in_args
+            if lbl.endswith(")"):
+                lbl = f"{lbl[:-1]} + noref)"
+            else:
+                lbl = f"{lbl} (noref)"
         return {
             "name": name,
-            "label": label,
-            "input_args": list(input_args),
-            "vf": _build_vf_chain(probe_step, proxy_w, proxy_h, need_scale, hw_mode=vf_mode),
+            "label": lbl,
+            "input_args": in_args,
+            "vf": _build_vf_chain(probe_step, proxy_w, proxy_h, need_scale, hw_mode=vf_mode, probe_fps=probe_fps),
             "is_gpu": is_gpu,
         }
 
@@ -277,6 +305,7 @@ def select_ffmpeg_decode_strategy(
     proxy_h: int,
     probe_step: int,
     codec_fourcc: str = "",
+    src_fps: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Selects the fastest verified `ffmpeg` decode pipeline for this host & video."""
     try:
@@ -293,12 +322,32 @@ def select_ffmpeg_decode_strategy(
         proxy_h=proxy_h,
         probe_step=probe_step,
         codec_fourcc=codec_fourcc,
+        src_fps=src_fps,
     )
     for cand in cands:
         if not cand.get("is_gpu"):
             return cand
         if _probe_ffmpeg_candidate(ffmpeg_exe, video_path, cand):
             return cand
+    # If every hardware + noref candidate failed, try non-noref GPU/CPU candidates before giving up
+    if src_fps and probe_step > 1:
+        fallback_cands = build_ffmpeg_hwaccel_candidates(
+            gpu_info=ginfo,
+            orig_w=orig_w,
+            orig_h=orig_h,
+            proxy_w=proxy_w,
+            proxy_h=proxy_h,
+            probe_step=probe_step,
+            codec_fourcc=codec_fourcc,
+            src_fps=src_fps,
+            skip_noref=False,
+        )
+        for cand in fallback_cands:
+            if not cand.get("is_gpu"):
+                return cand
+            if _probe_ffmpeg_candidate(ffmpeg_exe, video_path, cand):
+                return cand
+        return fallback_cands[-1]
     return cands[-1]
 
 
@@ -576,6 +625,7 @@ class FastMediaReader:
                 proxy_h=proxy_h,
                 probe_step=probe_step,
                 codec_fourcc=codec_fourcc,
+                src_fps=fps,
             )
             backend_label = strategy["label"]
             if is_proxy:
