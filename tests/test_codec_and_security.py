@@ -1790,6 +1790,59 @@ class TestSecurityReviewHardening:
         assert summary_cpu["device"] == "CPU"
         assert summary_cpu["display"] == "CPU (CPUExecutionProvider)"
 
+    def test_stt_auto_install_preserves_existing_gpu_ort_package(self, monkeypatch):
+        import builtins
+        import importlib.metadata as md
+        import sys
+        import types
+        from imgstd_project.core import config as cfg_mod
+        from imgstd_project.core import transcript as trn_mod
+
+        trn_mod._WHISPER_MODEL_CACHE.clear()
+        monkeypatch.setattr(cfg_mod, "detect_hardware_profile", lambda: {"has_cuda": False, "device": "cpu", "cpu_cores": 4})
+        monkeypatch.setattr(
+            md,
+            "distribution",
+            lambda name: object() if name == "onnxruntime-directml" else (_ for _ in ()).throw(md.PackageNotFoundError(name)),
+        )
+
+        install_calls = []
+
+        class _FakeWhisper:
+            def __init__(self, *args, **kwargs):
+                pass
+
+        fake_fw = types.ModuleType("faster_whisper")
+        fake_fw.WhisperModel = _FakeWhisper
+
+        def fake_install(pkgs, quiet=False, no_deps=False):
+            install_calls.append((list(pkgs), bool(no_deps)))
+            if any(p.startswith("faster-whisper") for p in pkgs):
+                sys.modules["faster_whisper"] = fake_fw
+
+        monkeypatch.setattr(cfg_mod, "_auto_install_python_deps", fake_install)
+        monkeypatch.delitem(sys.modules, "faster_whisper", raising=False)
+        real_import = builtins.__import__
+
+        def fake_import(name, *args, **kwargs):
+            if name == "faster_whisper" and "faster_whisper" not in sys.modules:
+                raise ImportError("No module named 'faster_whisper'")
+            return real_import(name, *args, **kwargs)
+
+        monkeypatch.setattr(builtins, "__import__", fake_import)
+
+        try:
+            res = trn_mod.ensure_stt_model_ready("tiny", auto_install_deps=True, quiet=True)
+            assert res["model_id"] == "faster-whisper-tiny"
+            assert len(install_calls) == 2
+            # Step 1 installs non-ORT deps without pulling CPU onnxruntime
+            assert all("onnxruntime" not in p for p in install_calls[0][0])
+            assert install_calls[0][1] is False
+            # Step 2 installs faster-whisper with --no-deps so GPU ORT is untouched
+            assert install_calls[1] == (["faster-whisper>=1.2.0"], True)
+        finally:
+            sys.modules.pop("faster_whisper", None)
+
     def test_stt_panns_guided_speech_windows_prevent_gap_collapse(self, monkeypatch, tmp_path):
         import sys
         import types

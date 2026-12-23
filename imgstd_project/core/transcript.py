@@ -206,9 +206,6 @@ def ensure_stt_model_ready(
     except ImportError as exc:
         if auto_install_deps:
             import importlib.metadata as md
-            import shutil
-            import subprocess
-            import sys
 
             had_gpu_ort = False
             for dist_name in ("onnxruntime-directml", "onnxruntime-gpu", "onnxruntime-rocm"):
@@ -219,15 +216,16 @@ def ensure_stt_model_ready(
                 except md.PackageNotFoundError:
                     pass
 
-            _auto_install_python_deps(["faster-whisper>=1.2.0"], quiet=quiet)
-
-            # Avoid letting faster-whisper's `onnxruntime` dependency shadow an existing GPU ORT package
-            if had_gpu_ort and "onnxruntime" not in sys.modules:
-                uv_exe = shutil.which("uv")
-                if uv_exe:
-                    subprocess.run([uv_exe, "pip", "uninstall", "--python", sys.executable, "onnxruntime"], check=False, capture_output=True)
-                else:
-                    subprocess.run([sys.executable, "-m", "pip", "uninstall", "-y", "onnxruntime"], check=False, capture_output=True)
+            if had_gpu_ort:
+                # Never let faster-whisper pull CPU `onnxruntime` over an installed GPU ORT runtime
+                # (works even when onnxruntime DLLs are already loaded in sys.modules on Windows).
+                _auto_install_python_deps(
+                    ["ctranslate2>=4.0,<5", "huggingface-hub>=0.21", "tokenizers>=0.19,<1", "av>=11", "tqdm"],
+                    quiet=quiet,
+                )
+                _auto_install_python_deps(["faster-whisper>=1.2.0"], quiet=quiet, no_deps=True)
+            else:
+                _auto_install_python_deps(["faster-whisper>=1.2.0"], quiet=quiet)
 
             from faster_whisper import WhisperModel
         else:
@@ -235,6 +233,8 @@ def ensure_stt_model_ready(
                 "Optional STT requires 'faster-whisper'. Install with: pip install \"imgstd[stt]\" "
                 "(or pip install faster-whisper)."
             ) from exc
+
+    os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
 
     hw = detect_hardware_profile()
     device = "cuda" if hw.get("has_cuda") else "cpu"

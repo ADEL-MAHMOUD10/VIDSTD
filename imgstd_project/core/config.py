@@ -274,7 +274,7 @@ NEURAL_EXTRA_PACKAGES = [
 ]
 
 
-def _auto_install_python_deps(packages: List[str], quiet: bool = False) -> None:
+def _auto_install_python_deps(packages: List[str], quiet: bool = False, no_deps: bool = False) -> None:
     """Installs missing optional Python packages into the active interpreter (prefers `uv pip` for uv-tool venvs)."""
     import importlib
     import shutil
@@ -283,9 +283,15 @@ def _auto_install_python_deps(packages: List[str], quiet: bool = False) -> None:
 
     uv_exe = shutil.which("uv")
     if uv_exe:
-        cmd = [uv_exe, "pip", "install", "--python", sys.executable, *packages]
+        cmd = [uv_exe, "pip", "install", "--python", sys.executable]
+        if no_deps:
+            cmd.append("--no-deps")
+        cmd.extend(packages)
     else:
-        cmd = [sys.executable, "-m", "pip", "install", *packages]
+        cmd = [sys.executable, "-m", "pip", "install"]
+        if no_deps:
+            cmd.append("--no-deps")
+        cmd.extend(packages)
 
     if not quiet:
         print(f"[*] Installing missing optional dependencies ({', '.join(packages)})...")
