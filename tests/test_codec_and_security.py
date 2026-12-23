@@ -2462,6 +2462,44 @@ class TestSecurityReviewHardening:
         with pytest.raises(ValueError, match="exceeds stream size"):
             dec._parse_gop_table(bad_gop_oob, stream_size=500, total_frames=10)
 
+        # Whole-table GOP validation: duplicates, overlapping byte ranges, TOTAL_GOPS mismatch, frame gaps
+        dup_gop = (
+            "[GOP_OFFSET_TABLE]\n"
+            "GOP:000|START_F:0|END_F:4|SCENE:001|BYTE_OFFSET:100|BYTE_LEN:50|GOP_SHA256:a\n"
+            "GOP:000|START_F:5|END_F:9|SCENE:001|BYTE_OFFSET:160|BYTE_LEN:50|GOP_SHA256:b\n"
+            "[/GOP_OFFSET_TABLE]"
+        )
+        with pytest.raises(ValueError, match="Duplicate GOP index"):
+            dec._parse_gop_table(dup_gop, stream_size=500, total_frames=10, expected_total_gops=2)
+
+        overlap_bytes_gop = (
+            "[GOP_OFFSET_TABLE]\n"
+            "GOP:000|START_F:0|END_F:4|SCENE:001|BYTE_OFFSET:100|BYTE_LEN:80|GOP_SHA256:a\n"
+            "GOP:001|START_F:5|END_F:9|SCENE:001|BYTE_OFFSET:150|BYTE_LEN:50|GOP_SHA256:b\n"
+            "[/GOP_OFFSET_TABLE]"
+        )
+        with pytest.raises(ValueError, match="Overlapping GOP byte ranges"):
+            dec._parse_gop_table(overlap_bytes_gop, stream_size=500, total_frames=10, expected_total_gops=2)
+
+        gap_frames_gop = (
+            "[GOP_OFFSET_TABLE]\n"
+            "GOP:000|START_F:0|END_F:4|SCENE:001|BYTE_OFFSET:100|BYTE_LEN:50|GOP_SHA256:a\n"
+            "GOP:001|START_F:6|END_F:9|SCENE:001|BYTE_OFFSET:160|BYTE_LEN:50|GOP_SHA256:b\n"
+            "[/GOP_OFFSET_TABLE]"
+        )
+        with pytest.raises(ValueError, match="Frame coverage gap"):
+            dec._parse_gop_table(gap_frames_gop, stream_size=500, total_frames=10, expected_total_gops=2)
+
+        incomplete_gop = (
+            "[GOP_OFFSET_TABLE]\n"
+            "GOP:000|START_F:0|END_F:7|SCENE:001|BYTE_OFFSET:100|BYTE_LEN:50|GOP_SHA256:a\n"
+            "[/GOP_OFFSET_TABLE]"
+        )
+        with pytest.raises(ValueError, match="Incomplete GOP frame coverage"):
+            dec._parse_gop_table(incomplete_gop, stream_size=500, total_frames=10, expected_total_gops=1)
+        with pytest.raises(ValueError, match="row count mismatch"):
+            dec._parse_gop_table(incomplete_gop, stream_size=500, total_frames=8, expected_total_gops=2)
+
     def test_video_delta_strict_validation_and_imwrite_failure(self, monkeypatch, tmp_path):
         import cv2
         import zstandard as zstd

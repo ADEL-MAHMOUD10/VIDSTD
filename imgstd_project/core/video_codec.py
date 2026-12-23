@@ -1042,7 +1042,12 @@ class VideoDecoder:
 
                 f.seek(gop_table_offset)
                 gop_table_str = f.read(gop_table_len).decode("utf-8")
-                gop_rows = self._parse_gop_table(gop_table_str, stream_size=file_size, total_frames=hdr["TOTAL_FRAMES"])
+                gop_rows = self._parse_gop_table(
+                    gop_table_str,
+                    stream_size=file_size,
+                    total_frames=hdr["TOTAL_FRAMES"],
+                    expected_total_gops=hdr["TOTAL_GOPS"],
+                )
 
                 # Locate target GOP row containing frame_index
                 target_gop = None
@@ -1064,7 +1069,12 @@ class VideoDecoder:
             if hdr.get("MODE") == "SEMANTIC_REF":
                 raise ValueError("Cannot extract pixels from a MODE:SEMANTIC_REF reference file (no pixel residuals stored). Use vid-inspect for AI analysis.")
             gop_table_str = self._extract_block(stream, hdr, "GOP_TABLE")
-            gop_rows = self._parse_gop_table(gop_table_str, stream_size=len(stream_bytes), total_frames=hdr["TOTAL_FRAMES"])
+            gop_rows = self._parse_gop_table(
+                gop_table_str,
+                stream_size=len(stream_bytes),
+                total_frames=hdr["TOTAL_FRAMES"],
+                expected_total_gops=hdr["TOTAL_GOPS"],
+            )
 
             target_gop = None
             for row in gop_rows:
@@ -1215,7 +1225,12 @@ class VideoDecoder:
             total_frames = hdr["TOTAL_FRAMES"]
             if hdr.get("MODE") == "SEMANTIC_REF":
                 raise ValueError("Cannot decode pixels from a MODE:SEMANTIC_REF reference file (no pixel residuals stored). Use the original source video or vid-inspect for AI analysis.")
-            gop_rows = self._parse_gop_table(gop_table_str, stream_size=stream_size, total_frames=total_frames)
+            gop_rows = self._parse_gop_table(
+                gop_table_str,
+                stream_size=stream_size,
+                total_frames=total_frames,
+                expected_total_gops=hdr["TOTAL_GOPS"],
+            )
 
             audio_bytes = None
             audio_format = None
@@ -1397,9 +1412,10 @@ class VideoDecoder:
         table_str: str,
         stream_size: Optional[int] = None,
         total_frames: Optional[int] = None,
+        expected_total_gops: Optional[int] = None,
     ) -> List[Dict[str, Any]]:
-        rows = []
-        prev_end_f = -1
+        rows: List[Dict[str, Any]] = []
+        seen_gop_ids: set[int] = set()
         for line in table_str.strip().split("\n"):
             line = line.strip()
             if not line.startswith("GOP:"):
@@ -1421,14 +1437,9 @@ class VideoDecoder:
             }
             if row["gop_idx"] < 0 or row["start_f"] < 0 or row["end_f"] < row["start_f"]:
                 raise ValueError(f"Malformed GOP entry frame range: {row}")
-            if row["start_f"] <= prev_end_f:
-                raise ValueError(
-                    f"Non-monotonic or overlapping GOP frame range: start_f={row['start_f']} <= prev_end_f={prev_end_f}."
-                )
-            if total_frames is not None and total_frames > 0 and row["end_f"] >= total_frames:
-                raise ValueError(
-                    f"GOP end_f={row['end_f']} exceeds TOTAL_FRAMES={total_frames}."
-                )
+            if row["gop_idx"] in seen_gop_ids:
+                raise ValueError(f"Duplicate GOP index detected in [GOP_OFFSET_TABLE]: GOP:{row['gop_idx']}")
+            seen_gop_ids.add(row["gop_idx"])
             if row["byte_offset"] < 0 or row["byte_len"] <= 0 or row["byte_len"] > MAX_GOP_BLOCK_BYTES:
                 raise ValueError(
                     f"Malformed GOP byte bounds: offset={row['byte_offset']}, len={row['byte_len']}."
@@ -1439,8 +1450,59 @@ class VideoDecoder:
                 raise ValueError(
                     f"GOP byte range [{row['byte_offset']}, {row['byte_offset'] + row['byte_len']}) exceeds stream size ({stream_size})."
                 )
-            prev_end_f = row["end_f"]
             rows.append(row)
+
+        # Table-wide integrity checks across all parsed GOP rows
+        if expected_total_gops is not None and len(rows) != int(expected_total_gops):
+            raise ValueError(
+                f"GOP table row count mismatch: found {len(rows)}, expected TOTAL_GOPS={expected_total_gops}."
+            )
+
+        # 1. Check non-overlapping byte ranges across all GOP blocks
+        byte_spans = sorted(
+            ((r["byte_offset"], r["byte_offset"] + r["byte_len"], r["gop_idx"]) for r in rows),
+            key=lambda item: item[0],
+        )
+        for i in range(1, len(byte_spans)):
+            prev_s, prev_e, prev_id = byte_spans[i - 1]
+            cur_s, _, cur_id = byte_spans[i]
+            if cur_s < prev_e:
+                raise ValueError(
+                    f"Overlapping GOP byte ranges: GOP:{prev_id} [{prev_s},{prev_e}) overlaps GOP:{cur_id} at {cur_s}."
+                )
+
+        # 2. Check contiguous, gap-free frame coverage
+        if rows:
+            prev_end_f = -1
+            for r in rows:
+                if prev_end_f == -1:
+                    if total_frames is not None and total_frames > 0 and r["start_f"] != 0:
+                        raise ValueError(
+                            f"GOP table frame coverage gap at start: first GOP starts at frame {r['start_f']} (expected 0)."
+                        )
+                else:
+                    if r["start_f"] <= prev_end_f:
+                        raise ValueError(
+                            f"Non-monotonic or overlapping GOP frame range: start_f={r['start_f']} <= prev_end_f={prev_end_f}."
+                        )
+                    if r["start_f"] != prev_end_f + 1:
+                        raise ValueError(
+                            f"Frame coverage gap in GOP table: previous GOP ended at {prev_end_f}, next starts at {r['start_f']}."
+                        )
+                if total_frames is not None and total_frames > 0 and r["end_f"] >= total_frames:
+                    raise ValueError(
+                        f"GOP end_f={r['end_f']} exceeds TOTAL_FRAMES={total_frames}."
+                    )
+                prev_end_f = r["end_f"]
+            if total_frames is not None and total_frames > 0 and prev_end_f != total_frames - 1:
+                raise ValueError(
+                    f"Incomplete GOP frame coverage: last GOP ends at {prev_end_f}, expected {total_frames - 1}."
+                )
+        elif total_frames is not None and total_frames > 0:
+            raise ValueError(
+                f"Empty GOP table for stream declaring TOTAL_FRAMES={total_frames}."
+            )
+
         return rows
 
 
@@ -1809,14 +1871,24 @@ class VideoInspector:
                 decoder = VideoDecoder()
                 is_file = (not vidstd_source.startswith("VIDSTD::")) and len(vidstd_source) < 4096 and os.path.exists(vidstd_source)
                 if is_file:
+                    file_size = os.path.getsize(vidstd_source)
                     with open(vidstd_source, "rb") as f:
                         hdr = decoder._parse_vid_hdr(f.read(16384).decode("utf-8", errors="replace"))
+                        validate_vidstd_header(hdr, stream_size=file_size)
                         f.seek(hdr["GOP_TABLE_OFFSET"])
                         gop_table_str = f.read(hdr["GOP_TABLE_LEN"]).decode("utf-8")
+                    s_size = file_size
                 else:
+                    s_size = len(vidstd_source.encode("utf-8"))
                     hdr = decoder._parse_vid_hdr(vidstd_source)
+                    validate_vidstd_header(hdr, stream_size=s_size)
                     gop_table_str = decoder._extract_block(vidstd_source, hdr, "GOP_TABLE")
-                gop_rows = decoder._parse_gop_table(gop_table_str)
+                gop_rows = decoder._parse_gop_table(
+                    gop_table_str,
+                    stream_size=s_size,
+                    total_frames=hdr["TOTAL_FRAMES"],
+                    expected_total_gops=hdr["TOTAL_GOPS"],
+                )
                 for row in gop_rows:
                     if row["start_f"] <= target_frame <= row["end_f"]:
                         nearest_keyframe = row["start_f"]
