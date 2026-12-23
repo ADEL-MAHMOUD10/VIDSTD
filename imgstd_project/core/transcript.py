@@ -264,16 +264,66 @@ def ensure_stt_model_ready(
     }
 
 
+def _extract_panns_speech_windows(
+    pre_audio: Optional[Dict[str, Any]],
+    min_score: float = 0.22,
+    pad_sec: float = 0.5,
+    merge_gap_sec: float = 1.5,
+) -> Optional[List[Tuple[float, float]]]:
+    """
+    Extracts merged `(start_sec, end_sec)` speech candidate windows from PANNs `decoded_windows`.
+    Returns `None` if no PANNs window metadata is available (so caller falls back to Silero VAD).
+    """
+    if not pre_audio or not pre_audio.get("has_audio"):
+        return None
+    windows = pre_audio.get("decoded_windows") or []
+    if not windows:
+        return None
+
+    raw_spans: List[Tuple[float, float]] = []
+    for w in windows:
+        if w.get("is_silent"):
+            continue
+        groups = w.get("groups") or {}
+        has_speech = float(groups.get("speech", 0.0)) >= min_score
+        if not has_speech:
+            for tag_name, score in w.get("tags") or []:
+                if tag_name in _SPEECH_TAGS and float(score) >= min_score:
+                    has_speech = True
+                    break
+        if has_speech:
+            st = max(0.0, float(w.get("start_sec", 0.0)) - pad_sec)
+            en = max(st, float(w.get("end_sec", st)) + pad_sec)
+            raw_spans.append((st, en))
+
+    if not raw_spans:
+        return None
+
+    raw_spans.sort(key=lambda x: x[0])
+    merged: List[Tuple[float, float]] = [raw_spans[0]]
+    for st, en in raw_spans[1:]:
+        prev_st, prev_en = merged[-1]
+        if st <= prev_en + merge_gap_sec:
+            merged[-1] = (prev_st, max(prev_en, en))
+        else:
+            merged.append((st, en))
+    return merged
+
+
 def transcribe_audio_faster_whisper(
     video_path: str,
     model_size: str = "tiny",
     language: Optional[str] = None,
     auto_install_deps: bool = False,
     quiet: bool = False,
+    speech_windows: Optional[List[Tuple[float, float]]] = None,
 ) -> Dict[str, Any]:
     """
     Opt-in ultra-fast STT via `faster-whisper` (`CTranslate2`, zero PyTorch):
-    Uses `int8` on CPU / `float16` on CUDA, greedy `beam_size=1`, and `vad_filter=True`.
+    Uses `int8` on CPU / `float16` on CUDA, greedy `beam_size=1`.
+    When `speech_windows` from PANNs are supplied, transcribes each candidate speech
+    window directly with `vad_filter=False` so loud music/action audio cannot drop
+    dialogue or cause cross-gap timestamp collapse.
     """
     from .config import detect_hardware_profile
 
@@ -291,32 +341,87 @@ def transcribe_audio_faster_whisper(
     if pcm_16k is not None and len(pcm_16k) > 0:
         audio_input = pcm_16k
 
-    raw_segments, info = model.transcribe(
-        audio_input,
-        beam_size=1,
-        vad_filter=True,
-        language=language,
-        condition_on_previous_text=False,
-    )
-    det_lang = getattr(info, "language", None) or language or "auto"
+    det_lang: str = language or "auto"
     segments: List[Dict[str, Any]] = []
-    for seg in raw_segments:
-        txt = re.sub(r"\s+", " ", str(getattr(seg, "text", "") or "")).strip()
-        if not txt:
-            continue
-        idx = len(segments) + 1
-        st = round(float(getattr(seg, "start", 0.0)), 2)
-        en = round(max(st, float(getattr(seg, "end", st))), 2)
-        segments.append(
-            {
-                "transcript_id": f"TRN:{idx:03d}",
-                "start_time_sec": st,
-                "end_time_sec": en,
-                "lang": str(det_lang),
-                "source": f"faster-whisper:{model_size}",
-                "text": txt,
-            }
+
+    def _is_hallucination(seg: Any) -> bool:
+        no_sp = float(getattr(seg, "no_speech_prob", 0.0) or 0.0)
+        avg_lp = float(getattr(seg, "avg_logprob", 0.0) or 0.0)
+        return no_sp > 0.75 and avg_lp < -1.0
+
+    if speech_windows and pcm_16k is not None and len(pcm_16k) > 0:
+        sr = 16000
+        total_len = len(pcm_16k)
+        total_dur = total_len / float(sr)
+        for w_st, w_en in speech_windows:
+            c_st = max(0.0, min(total_dur, float(w_st)))
+            c_en = max(c_st, min(total_dur, float(w_en)))
+            s0 = int(round(c_st * sr))
+            s1 = int(round(c_en * sr))
+            if s1 - s0 < int(0.15 * sr):
+                continue
+            chunk = pcm_16k[s0:s1]
+            raw_segments, info = model.transcribe(
+                chunk,
+                beam_size=1,
+                vad_filter=False,
+                language=language,
+                condition_on_previous_text=False,
+                no_speech_threshold=0.6,
+            )
+            if det_lang == "auto":
+                info_lang = getattr(info, "language", None)
+                if info_lang:
+                    det_lang = str(info_lang)
+            for seg in raw_segments:
+                if _is_hallucination(seg):
+                    continue
+                txt = re.sub(r"\s+", " ", str(getattr(seg, "text", "") or "")).strip()
+                if not txt:
+                    continue
+                idx = len(segments) + 1
+                st = round(max(c_st, min(c_en, c_st + float(getattr(seg, "start", 0.0)))), 2)
+                en = round(max(st, min(c_en, c_st + float(getattr(seg, "end", 0.0)))), 2)
+                segments.append(
+                    {
+                        "transcript_id": f"TRN:{idx:03d}",
+                        "start_time_sec": st,
+                        "end_time_sec": en,
+                        "lang": str(det_lang),
+                        "source": f"faster-whisper:{model_size}",
+                        "text": txt,
+                    }
+                )
+    else:
+        raw_segments, info = model.transcribe(
+            audio_input,
+            beam_size=1,
+            vad_filter=True,
+            vad_parameters={"threshold": 0.25, "min_silence_duration_ms": 350, "speech_pad_ms": 250},
+            language=language,
+            condition_on_previous_text=False,
+            no_speech_threshold=0.6,
         )
+        det_lang = str(getattr(info, "language", None) or language or "auto")
+        for seg in raw_segments:
+            if _is_hallucination(seg):
+                continue
+            txt = re.sub(r"\s+", " ", str(getattr(seg, "text", "") or "")).strip()
+            if not txt:
+                continue
+            idx = len(segments) + 1
+            st = round(float(getattr(seg, "start", 0.0)), 2)
+            en = round(max(st, float(getattr(seg, "end", st))), 2)
+            segments.append(
+                {
+                    "transcript_id": f"TRN:{idx:03d}",
+                    "start_time_sec": st,
+                    "end_time_sec": en,
+                    "lang": str(det_lang),
+                    "source": f"faster-whisper:{model_size}",
+                    "text": txt,
+                }
+            )
 
     return {
         "has_transcript": bool(segments),
@@ -352,10 +457,12 @@ def extract_video_transcript(
     if not _panns_detected_speech(pre_audio):
         return {"has_transcript": False, "source": "skipped_no_speech", "language": "", "segments": []}
 
+    speech_windows = _extract_panns_speech_windows(pre_audio)
     return transcribe_audio_faster_whisper(
         video_path,
         model_size=stt_model,
         language=stt_lang,
         auto_install_deps=auto_install_deps,
         quiet=quiet,
+        speech_windows=speech_windows,
     )

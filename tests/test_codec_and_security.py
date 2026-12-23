@@ -1432,3 +1432,78 @@ class TestSecurityReviewHardening:
         ready = trn_mod.ensure_stt_model_ready("tiny", auto_install_deps=False, quiet=True)
         assert ready["model_id"] == "faster-whisper-tiny"
         assert "ready" in ready["status"]
+
+    def test_stt_panns_guided_speech_windows_prevent_gap_collapse(self, monkeypatch, tmp_path):
+        import sys
+        import types
+        import numpy as np
+        from imgstd_project.core import transcript as trn_mod
+        from imgstd_project.core import audio_panns as ap_mod
+        from imgstd_project.core import config as cfg_mod
+
+        vid_file = tmp_path / "action.mp4"
+        vid_file.write_bytes(b"dummy")
+
+        pre_audio = {
+            "has_audio": True,
+            "decoded_windows": [
+                {"start_sec": 10.0, "end_sec": 12.0, "is_silent": False, "groups": {"speech": 0.45}, "tags": [("Speech", 0.45)]},
+                {"start_sec": 12.5, "end_sec": 14.5, "is_silent": False, "groups": {"speech": 0.60}, "tags": [("Speech", 0.60)]},
+                {"start_sec": 40.0, "end_sec": 43.0, "is_silent": False, "groups": {"music": 0.85}, "tags": [("Music", 0.85)]},
+                {"start_sec": 239.0, "end_sec": 242.0, "is_silent": False, "groups": {"speech": 0.87}, "tags": [("Speech", 0.87)]},
+            ],
+        }
+
+        windows = trn_mod._extract_panns_speech_windows(pre_audio)
+        assert windows == [(9.5, 15.0), (238.5, 242.5)]
+
+        fake_pcm = np.zeros(250 * 16000, dtype=np.float32)
+        monkeypatch.setattr(ap_mod, "extract_audio_pcm_ffmpeg", lambda _p, sample_rate=16000: fake_pcm)
+        monkeypatch.setattr(cfg_mod, "detect_hardware_profile", lambda: {"has_cuda": False, "device": "cpu", "cpu_cores": 4})
+        monkeypatch.setattr(trn_mod, "extract_subtitles", lambda _p: None)
+
+        class FakeSeg:
+            def __init__(self, start, end, text, no_speech_prob=0.1, avg_logprob=-0.2):
+                self.start = start
+                self.end = end
+                self.text = text
+                self.no_speech_prob = no_speech_prob
+                self.avg_logprob = avg_logprob
+
+        class FakeInfo:
+            language = "en"
+
+        calls = []
+
+        class FakeWhisperModel:
+            def __init__(self, model_size, device="cpu", compute_type="int8", download_root=None):
+                pass
+
+            def transcribe(self, audio, **kwargs):
+                calls.append((len(audio), kwargs))
+                if len(calls) == 1:
+                    return [
+                        FakeSeg(0.5, 2.0, "Move out!"),
+                        FakeSeg(0.0, 5.0, "Thank you!", no_speech_prob=0.90, avg_logprob=-1.4),
+                    ], FakeInfo()
+                return [FakeSeg(0.4, 3.8, "On my signal, be ready.")], FakeInfo()
+
+        fake_mod = types.ModuleType("faster_whisper")
+        fake_mod.WhisperModel = FakeWhisperModel
+        monkeypatch.setitem(sys.modules, "faster_whisper", fake_mod)
+        trn_mod._WHISPER_MODEL_CACHE.clear()
+
+        res = trn_mod.extract_video_transcript(
+            str(vid_file), enable_stt=True, stt_model="tiny", pre_audio=pre_audio
+        )
+        assert len(calls) == 2
+        assert calls[0][1]["vad_filter"] is False
+        assert calls[1][1]["vad_filter"] is False
+        assert res["has_transcript"] is True
+        assert len(res["segments"]) == 2
+        assert res["segments"][0]["text"] == "Move out!"
+        assert res["segments"][0]["start_time_sec"] == 10.0
+        assert res["segments"][0]["end_time_sec"] == 11.5
+        assert res["segments"][1]["text"] == "On my signal, be ready."
+        assert res["segments"][1]["start_time_sec"] == 238.9
+        assert res["segments"][1]["end_time_sec"] == 242.3
