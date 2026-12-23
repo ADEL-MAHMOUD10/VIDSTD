@@ -1993,17 +1993,19 @@ class TestSecurityReviewHardening:
         assert "scale_cuda=w=640:h=360" in (nv_win[0]["vf"] or "")
         assert "select=not(mod(n\\,4))" in (nv_win[0]["vf"] or "")
 
-        # With src_fps supplied, -skip_frame noref + PTS-accurate fps filter are enabled
+        # With src_fps supplied: GPU puts scale_cuda -> hwdownload -> format=nv12 -> fps=... (no noref),
+        # while CPU puts -skip_frame noref + fps=... before scale.
         nv_noref = mio_mod.build_ffmpeg_hwaccel_candidates(
             platform_name="win32",
             gpu_info={"detected": True, "vendor": "nvidia", "name": "Test NVIDIA GPU"},
             orig_w=1920, orig_h=1080, proxy_w=640, proxy_h=360, probe_step=4,
             codec_fourcc="avc1", cpu_cores=12, override="auto", src_fps=23.976,
         )
-        assert nv_noref[0]["input_args"][:2] == ["-skip_frame", "noref"]
-        assert "fps=5.994000" in (nv_noref[0]["vf"] or "")
-        assert "scale_cuda=w=640:h=360" in (nv_noref[0]["vf"] or "")
-        assert "noref" in nv_noref[0]["label"]
+        assert "-skip_frame" not in nv_noref[0]["input_args"]
+        vf_gpu = nv_noref[0]["vf"] or ""
+        assert vf_gpu.index("scale_cuda=w=640:h=360") < vf_gpu.index("hwdownload") < vf_gpu.index("fps=5.994000")
+        assert nv_noref[-1]["input_args"][:2] == ["-skip_frame", "noref"]
+        assert "noref" in nv_noref[-1]["label"]
 
         mac = mio_mod.build_ffmpeg_hwaccel_candidates(
             platform_name="darwin",

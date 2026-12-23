@@ -57,26 +57,37 @@ def _build_vf_chain(
     probe_fps: Optional[float] = None,
 ) -> Optional[str]:
     parts: List[str] = []
+    drop_filter: Optional[str] = None
     if probe_step > 1:
         if probe_fps is not None and probe_fps > 0:
-            parts.append(f"fps={probe_fps:.6f}")
+            drop_filter = f"fps={probe_fps:.6f}"
         else:
-            parts.append(f"select=not(mod(n\\,{probe_step}))")
+            drop_filter = f"select=not(mod(n\\,{probe_step}))"
 
     if hw_mode == "cuda+scale_cuda":
+        # Verified fast path: scale on GPU -> hwdownload -> format=nv12 -> frame drop
+        # (placing fps/select before scale_cuda adds ~5s of CUDA-frame sync overhead!)
         parts.append(f"scale_cuda=w={proxy_w}:h={proxy_h}:interp_algo=bilinear:format=nv12")
         parts.append("hwdownload")
         parts.append("format=nv12")
+        if drop_filter:
+            parts.append(drop_filter)
     elif hw_mode == "vaapi+scale_vaapi":
         parts.append(f"scale_vaapi=w={proxy_w}:h={proxy_h}:format=nv12")
         parts.append("hwdownload")
         parts.append("format=nv12")
+        if drop_filter:
+            parts.append(drop_filter)
     elif hw_mode == "d3d11va-hw":
         parts.append("hwdownload")
         parts.append("format=nv12")
+        if drop_filter:
+            parts.append(drop_filter)
         if need_scale:
             parts.append(f"scale={proxy_w}:{proxy_h}:flags=fast_bilinear")
     else:
+        if drop_filter:
+            parts.append(drop_filter)
         if need_scale:
             parts.append(f"scale={proxy_w}:{proxy_h}:flags=fast_bilinear")
 
@@ -121,14 +132,15 @@ def build_ffmpeg_hwaccel_candidates(
 
     if probe_step > 1 and src_fps and src_fps > 0:
         if skip_noref is not None:
-            use_noref = bool(skip_noref)
+            use_noref_cpu = bool(skip_noref)
         else:
-            use_noref = os.environ.get("IMGSTD_FFMPEG_SKIP_NOREF", "1").strip().lower() not in (
+            use_noref_cpu = os.environ.get("IMGSTD_FFMPEG_SKIP_NOREF", "1").strip().lower() not in (
                 "0", "false", "no", "off"
             )
+        probe_fps: Optional[float] = float(src_fps) / float(probe_step)
     else:
-        use_noref = False
-    probe_fps = (float(src_fps) / float(probe_step)) if use_noref else None
+        use_noref_cpu = False
+        probe_fps = None
 
     if override is None:
         env_ovr = os.environ.get("IMGSTD_FFMPEG_HWACCEL", "").strip().lower()
@@ -144,12 +156,11 @@ def build_ffmpeg_hwaccel_candidates(
     def _mk(name: str, label: str, input_args: List[str], vf_mode: Optional[str], is_gpu: bool) -> Dict[str, Any]:
         in_args = list(input_args)
         lbl = label
-        if use_noref:
+        # Apply -skip_frame noref on CPU decode where it measurably skips B-frames;
+        # keep GPU hardware decoders (e.g. NVDEC) clean for max sustained throughput.
+        if use_noref_cpu and not is_gpu:
             in_args = ["-skip_frame", "noref"] + in_args
-            if lbl.endswith(")"):
-                lbl = f"{lbl[:-1]} + noref)"
-            else:
-                lbl = f"{lbl} (noref)"
+            lbl = f"{lbl} (noref)"
         return {
             "name": name,
             "label": lbl,
@@ -640,7 +651,7 @@ class FastMediaReader:
                     and hasattr(cv2, "COLOR_YUV2RGB_NV12")
                 )
                 pix_fmt = "nv12" if use_nv12 else "rgb24"
-                cmd = [ffmpeg_exe, "-nostdin", "-v", "error"]
+                cmd = [ffmpeg_exe, "-nostdin", "-v", "error", "-an", "-sn", "-dn"]
                 cmd.extend(strategy["input_args"])
                 cmd.extend(["-i", video_path])
                 if strategy.get("vf"):
