@@ -231,7 +231,8 @@ vidstd vid-ref "video.mp4" --smolvlm2 --stt -o "video_ref.vidstd"
 # Or skip audio event tagging (PANNs MobileNetV2 + ffmpeg):
 vidstd vid-ref "video.mp4" --no-audio -o "video_ref.vidstd"
 
-# Sub-millisecond context extraction for any text-only LLM:
+# Sub-millisecond context extraction for any text-only LLM
+# (includes a compact English Reading Guide & <media_text> prompt-injection delimiters — see docs/AI_GUIDE.md):
 vidstd vid-inspect "video_ref.vidstd" --llm
 vidstd vid-inspect "video_ref.vidstd" --json
 
@@ -337,6 +338,7 @@ pytest tests/test_codec_and_security.py -v
 
 ## Additional Documentation & License
 
+- [AI & Developer Reading Guide (`--llm` & System Prompts)](docs/AI_GUIDE.md)
 - [CLI & API Reference (English)](imgstd_project/COMMANDS_EN.md)
 - [دليل الأوامر (العربية)](imgstd_project/COMMANDS.md)
 - [Protocol Specification](imgstd_project/spec/protocol_spec.md)

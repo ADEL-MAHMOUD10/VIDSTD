@@ -31,8 +31,9 @@ restored_output.png
 verified_restored.png
 ai_demo_*
 
-# Local Showcase Website (excluded from Git for now)
-docs/
+# Local Showcase Website (excluded from Git for now; keep docs/AI_GUIDE.md tracked)
+docs/*
+!docs/AI_GUIDE.md
 
 # Environment, OS & IDE Files
 .env
