@@ -71,7 +71,7 @@ Follow this order on every `.vidstd` or `.imgstd` input — it works reliably on
 
 ### B. Video Container (`VIDSTD::V01`) — `[VID_HDR]` & `[TIMELINE_INDEX]`
 
-Note that `SCENE:` uses `-` between timestamps (`0.00s-16.02s`), while `CAM_MOTION:`, `AUD_EVT:`, `TRN:`, `TRK:`, and `TXT_TRK:` use `->` (`0.50s->2.00s`). When you run `vidstd vid-inspect --llm`, these records are formatted under Markdown headings (`## Scenes & Visual Timeline`, `## Tracked Physical Entities & Kinematics`, `## Visible Signage & Typography (OCR)`, `## Camera Ego-Motion`, `## Audio Events & Soundscape (PANNs MobileNetV2)`, and `## Speech Transcript & Subtitles`).
+Note that `SCENE:` uses `-` between timestamps (`0.00s-16.02s`), while `CAM_MOTION:`, `AUD_EVT:`, `TRN:`, `TRK:`, and `TXT_TRK:` use `->` (`0.50s->2.00s`). When you run `vidstd vid-inspect --llm`, these records are formatted compactly under Markdown headings (`## Scenes`, `## Objects`, `## OCR`, `## Camera`, `## Audio (PANNs)`, and `## Transcript`) with merged consecutive camera motions and compact `0.00-0.00s` timestamps to minimize tokens.
 
 | Record Prefix | Example Fields | Meaning |
 | :--- | :--- | :--- |

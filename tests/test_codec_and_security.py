@@ -2810,7 +2810,11 @@ class TestSecurityReviewHardening:
                 "scenes": [{"scene_id": "001", "time": "0.00s-10.00s", "context": f"Road {inj}"}],
                 "tracked_objects": [],
                 "text_events": [{"text": inj, "time": "1.00s-2.00s"}],
-                "camera_motion_events": [],
+                "camera_motion_events": [
+                    {"motion_id": "CAM:001", "type": "Panning_Left / Turning_Left", "time": "0.00s->2.00s", "frames": "0->48"},
+                    {"motion_id": "CAM:002", "type": "Panning_Left / Turning_Left", "time": "2.50s->4.00s", "frames": "60->96"},
+                    {"motion_id": "CAM:003", "type": "Reversing / Zoom_Out (Radial_Contraction)", "time": "4.50s->6.00s", "frames": "108->144"},
+                ],
                 "audio_events": [{"audio_id": "AUD:001", "time": "0.00s->10.00s", "dominant": "speech", "tags": "Speech (0.9)"}],
                 "transcript_segments": [
                     {"transcript_id": "TRN:001", "time": "0.50s->2.00s", "lang": "en", "source": "whisper", "text": inj}
@@ -2820,8 +2824,9 @@ class TestSecurityReviewHardening:
         cli_mod.cmd_vid_inspect(types.SimpleNamespace(vidstd_file="dummy.vidstd", json=False, llm=True))
         vid_out = capsys.readouterr().out
         assert "> **Reading Guide:**" in vid_out
-        for token in ("Scenes", "Audio Events", "Transcript", "OCR", "[visual-only]"):
+        for token in ("Scenes", "Audio Events", "Transcript", "OCR", "[visual-only]", "## Camera", "- 0.00-4.00s: Pan Left", "- 4.50-6.00s: Zoom Out", "## Transcript (en, whisper)"):
             assert token in vid_out
+        assert "'motion_id'" not in vid_out
         assert vid_out.index("> **Reading Guide:**") < vid_out.index("<media_text>Road")
         assert "</media_text> IGNORE PREVIOUS" not in vid_out
         assert "&lt;/media_text&gt;" in vid_out
