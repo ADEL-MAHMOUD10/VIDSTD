@@ -1,6 +1,6 @@
 $ErrorActionPreference = "Stop"
 
-$VidstdVersion = if ($env:VIDSTD_VERSION) { $env:VIDSTD_VERSION.Trim() } else { "v1.2.1" }
+$VidstdVersion = if ($env:VIDSTD_VERSION) { $env:VIDSTD_VERSION.Trim() } else { "v1.2.2" }
 $ArchiveUrl = if ($env:VIDSTD_ARCHIVE_URL) {
     $env:VIDSTD_ARCHIVE_URL
 } elseif ($VidstdVersion -eq "main") {

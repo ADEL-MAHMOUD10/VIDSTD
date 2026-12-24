@@ -1,3 +1,3 @@
 """IMGSTD & VIDSTD — Semantic-Lossless Media Codec & Non-Vision AI Reference Toolkit."""
 
-__version__ = "1.2.1"
+__version__ = "1.2.2"
