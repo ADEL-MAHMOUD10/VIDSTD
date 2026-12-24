@@ -251,7 +251,7 @@ def install_gpu_ort_runtime(quiet: bool = False, vendor: Optional[str] = None) -
             [
                 sys.executable,
                 "-c",
-                "from imgstd_project.core.config import _cuda_provider_loads_cleanly; import sys; sys.exit(0 if _pkg()._cuda_provider_loads_cleanly() else 1)",
+                "from imgstd_project.core.config import _cuda_provider_loads_cleanly; import sys; sys.exit(0 if _cuda_provider_loads_cleanly() else 1)",
             ],
             check=False,
             capture_output=True,
