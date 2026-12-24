@@ -224,7 +224,8 @@ def collect_doctor_report() -> Dict[str, Any]:
     import sys
 
     weights_root = _pkg().get_weights_root()
-    ffmpeg_path = shutil.which("ffmpeg")
+    from ..audio_panns import resolve_ffmpeg_exe
+    ffmpeg_path = resolve_ffmpeg_exe()
     if sys.platform == "win32":
         ffmpeg_hint = "winget install Gyan.FFmpeg"
     elif sys.platform == "darwin":

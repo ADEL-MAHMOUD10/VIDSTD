@@ -909,9 +909,49 @@ def ensure_ffmpeg_installed(quiet: bool = False, allow_system_pkg_mgr: bool = Tr
                         timeout=240,
                         check=False,
                     )
-                    wg_links = os.path.join(os.environ.get("LOCALAPPDATA", ""), "Microsoft", "WinGet", "Links")
-                    if wg_links and os.path.isdir(wg_links) and wg_links.lower() not in os.environ.get("PATH", "").lower():
-                        os.environ["PATH"] = f"{wg_links}{os.pathsep}{os.environ.get('PATH', '')}"
+                    # Refresh PATH from WinGet Links, WinGet Packages, and Windows Registry so
+                    # the newly installed Gyan.FFmpeg is detected immediately (no redundant imageio-ffmpeg download).
+                    extra_dirs: List[str] = []
+                    local_app = os.environ.get("LOCALAPPDATA", "")
+                    if local_app:
+                        wg_links = os.path.join(local_app, "Microsoft", "WinGet", "Links")
+                        if os.path.isdir(wg_links):
+                            extra_dirs.append(wg_links)
+                        wg_pkgs = os.path.join(local_app, "Microsoft", "WinGet", "Packages")
+                        if os.path.isdir(wg_pkgs):
+                            for entry in os.listdir(wg_pkgs):
+                                if entry.lower().startswith("gyan.ffmpeg"):
+                                    pkg_root = os.path.join(wg_pkgs, entry)
+                                    for r_dir, _, files in os.walk(pkg_root):
+                                        if "ffmpeg.exe" in (fn.lower() for fn in files):
+                                            extra_dirs.append(r_dir)
+                                            break
+                    try:
+                        import winreg
+                        for hive, subkey in (
+                            (winreg.HKEY_CURRENT_USER, r"Environment"),
+                            (winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"),
+                        ):
+                            try:
+                                with winreg.OpenKey(hive, subkey) as key:
+                                    reg_path, _ = winreg.QueryValueEx(key, "Path")
+                                    for part in str(reg_path).split(os.pathsep):
+                                        part = os.path.expandvars(part.strip())
+                                        if part and os.path.isdir(part):
+                                            extra_dirs.append(part)
+                            except OSError:
+                                pass
+                    except Exception:
+                        pass
+
+                    cur_parts = [p for p in os.environ.get("PATH", "").split(os.pathsep) if p]
+                    seen_lower = {os.path.normcase(os.path.abspath(p)) for p in cur_parts}
+                    for d in extra_dirs:
+                        nd = os.path.normcase(os.path.abspath(d))
+                        if nd not in seen_lower:
+                            cur_parts.insert(0, d)
+                            seen_lower.add(nd)
+                    os.environ["PATH"] = os.pathsep.join(cur_parts)
                     found = resolve_ffmpeg_exe()
                     if found:
                         return {"model_id": "ffmpeg", "status": "installed (winget)", "source": "system", "path": found}
