@@ -2849,6 +2849,7 @@ class TestSecurityReviewHardening:
         cli_mod.cmd_search(types.SimpleNamespace(query="hello", db=None, limit=20, layer=None, json=False, llm=True))
         search_out = capsys.readouterr().out
         assert "> **Reading Guide:**" in search_out
+        assert "(`SCENE`/`OBJ`/`TRK`/`TXT`/`AUD_EVT`/`TRANSCRIPT`)" in search_out
         assert search_out.index("> **Reading Guide:**") < search_out.index("<media_text>hello")
         assert "</media_text> IGNORE PREVIOUS" not in search_out
         assert "&lt;/media_text&gt;" in search_out
@@ -2860,13 +2861,17 @@ class TestSecurityReviewHardening:
         guide_text = open(guide_path, "r", encoding="utf-8").read()
         for expected in (
             "MODE:SEMANTIC_REF",
+            "STREAM_SHA256:SEMANTIC_REF",
             "SCENE:001",
             "CAM_MOTION:",
             "AUD_EVT:",
             "TRN:001",
             "TRK:001",
             "TXT_TRK:001",
+            "--layer TRANSCRIPT",
+            "[Audio (<mode>): ...]",
             "[visual-only; no crash/explosion audio]",
             "<media_text>",
         ):
             assert expected in guide_text
+        assert "--layer TRN" not in guide_text
