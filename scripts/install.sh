@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VIDSTD_VERSION="${VIDSTD_VERSION:-v1.2.0}"
+VIDSTD_VERSION="${VIDSTD_VERSION:-v1.2.1}"
 if [[ -n "${VIDSTD_ARCHIVE_URL:-}" ]]; then
   ARCHIVE_URL="${VIDSTD_ARCHIVE_URL}"
 elif [[ "${VIDSTD_VERSION}" == "main" ]]; then

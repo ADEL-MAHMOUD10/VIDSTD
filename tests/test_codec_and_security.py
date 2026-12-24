@@ -2681,7 +2681,7 @@ class TestSecurityReviewHardening:
         ps_src = open(os.path.join(root, "scripts", "install.ps1"), encoding="utf-8").read()
         assert "VIDSTD_VERSION" in sh_src and "refs/tags/" in sh_src
         assert "VIDSTD_VERSION" in ps_src and "refs/tags/" in ps_src
-        assert "v1.2.0" in sh_src and "v1.2.0" in ps_src
+        assert "v1.2.1" in sh_src and "v1.2.1" in ps_src
         assert "Gyan.FFmpeg" in ps_src and "ffmpeg" in sh_src
 
     def test_ensure_ffmpeg_installed_and_doctor_fix(self, monkeypatch, capsys):
