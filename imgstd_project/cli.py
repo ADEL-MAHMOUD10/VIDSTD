@@ -531,6 +531,11 @@ def cmd_setup(args):
         stt_res = ensure_stt_model_ready(model_size=stt_m, auto_install_deps=True, quiet=quiet)
         dl_list.append(stt_res)
 
+    from imgstd_project.core.config import ensure_ffmpeg_installed
+    ff_res = ensure_ffmpeg_installed(quiet=quiet)
+    if ff_res.get("status") != "already_ready":
+        dl_list.append(ff_res)
+
     if quiet:
         print(json.dumps({
             "setup_complete": True,
@@ -558,7 +563,7 @@ def cmd_setup(args):
     doc = collect_doctor_report()
     if not doc["ffmpeg"]["available"]:
         print(f"\n[!] Note: `ffmpeg` not found on PATH (needed for audio & video muxing).")
-        print(f"    Install via: {doc['ffmpeg']['install_hint']}")
+        print(f"    Run `vidstd doctor --fix` or install via: {doc['ffmpeg']['install_hint']}")
     else:
         print(f"    - ffmpeg:           {doc['ffmpeg']['path']}")
     print("    - Run `vidstd doctor` anytime to verify environment & acceleration status.")
@@ -702,10 +707,19 @@ def cmd_search(args):
 
 
 def cmd_doctor(args):
-    from imgstd_project.core.config import collect_doctor_report
+    from imgstd_project.core.config import collect_doctor_report, ensure_ffmpeg_installed
 
     rep = collect_doctor_report()
+    want_fix = bool(getattr(args, "fix", False) or getattr(args, "install_ffmpeg", False))
+    fix_actions = []
+    if want_fix and not rep["ffmpeg"]["available"]:
+        ff_res = ensure_ffmpeg_installed(quiet=bool(getattr(args, "json", False)))
+        fix_actions.append(ff_res)
+        rep = collect_doctor_report()
+
     if getattr(args, "json", False):
+        if fix_actions:
+            rep["fix_actions"] = fix_actions
         print(json.dumps(rep, indent=2, ensure_ascii=False))
         return
 
@@ -716,7 +730,7 @@ def cmd_doctor(args):
     if ff["available"]:
         print(f"  - ffmpeg:           OK ({ff['path']})")
     else:
-        print(f"  - ffmpeg:           MISSING -> install with: {ff['install_hint']}")
+        print(f"  - ffmpeg:           MISSING -> run `vidstd doctor --fix` (or: {ff['install_hint']})")
 
     ort = rep["onnxruntime"]
     if ort["available"]:
@@ -867,6 +881,7 @@ def main():
 
     # Doctor command (check ffmpeg, ORT providers, Rust acceleration, weights cache)
     p_doc = subparsers.add_parser("doctor", help="Check Python, ffmpeg, ONNX Runtime, Rust acceleration, and cached weights")
+    p_doc.add_argument("--fix", "--install-ffmpeg", dest="fix", help="Automatically install missing prerequisites such as ffmpeg", action="store_true")
     p_doc.add_argument("--json", help="Output diagnostics as JSON", action="store_true")
     p_doc.set_defaults(func=cmd_doctor)
 

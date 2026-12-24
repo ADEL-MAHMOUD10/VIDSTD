@@ -2682,3 +2682,69 @@ class TestSecurityReviewHardening:
         assert "VIDSTD_VERSION" in sh_src and "refs/tags/" in sh_src
         assert "VIDSTD_VERSION" in ps_src and "refs/tags/" in ps_src
         assert "v1.2.0" in sh_src and "v1.2.0" in ps_src
+        assert "Gyan.FFmpeg" in ps_src and "ffmpeg" in sh_src
+
+    def test_ensure_ffmpeg_installed_and_doctor_fix(self, monkeypatch, capsys):
+        import types
+        from imgstd_project.core import config as cfg_mod
+        from imgstd_project.core import audio_panns as ap_mod
+        from imgstd_project import cli as cli_mod
+
+        # 1. Already available -> returns immediately without installing
+        monkeypatch.setattr(ap_mod, "resolve_ffmpeg_exe", lambda: "/usr/bin/ffmpeg")
+        res_ok = cfg_mod.ensure_ffmpeg_installed(quiet=True)
+        assert res_ok["status"] == "already_ready" and res_ok["path"] == "/usr/bin/ffmpeg"
+
+        # 2. Missing -> falls back cleanly to imageio-ffmpeg when system pkg mgr disabled/unavailable
+        state = {"installed": False}
+        monkeypatch.setattr(ap_mod, "resolve_ffmpeg_exe", lambda: "/venv/ffmpeg" if state["installed"] else None)
+        installed_pkgs = []
+
+        def _fake_auto_install(pkgs, quiet=False):
+            installed_pkgs.extend(pkgs)
+            state["installed"] = True
+
+        monkeypatch.setattr(cfg_mod, "_auto_install_python_deps", _fake_auto_install)
+        res_fb = cfg_mod.ensure_ffmpeg_installed(quiet=True, allow_system_pkg_mgr=False)
+        assert res_fb["status"] == "installed (imageio-ffmpeg)"
+        assert res_fb["path"] == "/venv/ffmpeg"
+        assert any("imageio-ffmpeg" in p for p in installed_pkgs)
+
+        # 3. `vidstd doctor --fix` invokes ensure_ffmpeg_installed when ffmpeg is missing
+        fix_calls = []
+        reports = [
+            {
+                "python_version": "3.12.0", "platform": "win32",
+                "hardware": {"device": "cpu", "cpu_cores": 8},
+                "ffmpeg": {"available": False, "path": None, "install_hint": "winget install Gyan.FFmpeg"},
+                "onnxruntime": {"available": True, "version": "1.23.2", "providers": ["CPUExecutionProvider"]},
+                "rust_acceleration": {"pyo3_extension": True, "vidstd_fast_cli": None},
+                "weights_root": "weights",
+                "weights_cache": {
+                    "cached_count": 8, "pinned_manifest_total": 8, "missing_files": [],
+                    "active_scene_model": "mobileclip2-s0", "active_scene_cached": True,
+                },
+            },
+            {
+                "python_version": "3.12.0", "platform": "win32",
+                "hardware": {"device": "cpu", "cpu_cores": 8},
+                "ffmpeg": {"available": True, "path": "/venv/ffmpeg", "install_hint": "winget install Gyan.FFmpeg"},
+                "onnxruntime": {"available": True, "version": "1.23.2", "providers": ["CPUExecutionProvider"]},
+                "rust_acceleration": {"pyo3_extension": True, "vidstd_fast_cli": None},
+                "weights_root": "weights",
+                "weights_cache": {
+                    "cached_count": 8, "pinned_manifest_total": 8, "missing_files": [],
+                    "active_scene_model": "mobileclip2-s0", "active_scene_cached": True,
+                },
+            },
+        ]
+        monkeypatch.setattr(cfg_mod, "collect_doctor_report", lambda: reports.pop(0))
+        monkeypatch.setattr(
+            cfg_mod,
+            "ensure_ffmpeg_installed",
+            lambda quiet=False: (fix_calls.append(True) or {"model_id": "ffmpeg", "status": "installed (imageio-ffmpeg)", "path": "/venv/ffmpeg"}),
+        )
+        cli_mod.cmd_doctor(types.SimpleNamespace(fix=True, install_ffmpeg=False, json=False))
+        assert fix_calls == [True]
+        out = capsys.readouterr().out
+        assert "ffmpeg:" in out and "OK (/venv/ffmpeg)" in out

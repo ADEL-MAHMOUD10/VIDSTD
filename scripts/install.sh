@@ -24,6 +24,30 @@ if ! command -v uv >/dev/null 2>&1; then
   export PATH="${HOME}/.local/bin:${HOME}/.cargo/bin:${PATH}"
 fi
 
+# Ensure ffmpeg is installed (best-effort system package manager; falls back to imageio-ffmpeg in `vidstd setup`)
+if ! command -v ffmpeg >/dev/null 2>&1; then
+  echo "[*] 'ffmpeg' not found — attempting automatic installation..."
+  if [[ "$(uname -s)" == "Darwin" ]] && command -v brew >/dev/null 2>&1; then
+    brew install ffmpeg || true
+  elif [[ "$(id -u)" -eq 0 ]]; then
+    if command -v apt-get >/dev/null 2>&1; then
+      apt-get update -qq && apt-get install -y -qq ffmpeg || true
+    elif command -v dnf >/dev/null 2>&1; then
+      dnf install -y -q ffmpeg || true
+    elif command -v pacman >/dev/null 2>&1; then
+      pacman -S --noconfirm ffmpeg || true
+    fi
+  elif command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+    if command -v apt-get >/dev/null 2>&1; then
+      sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg || true
+    elif command -v dnf >/dev/null 2>&1; then
+      sudo dnf install -y -q ffmpeg || true
+    fi
+  else
+    echo "[*] System package manager requires privileges — 'vidstd setup' will install bundled imageio-ffmpeg fallback."
+  fi
+fi
+
 uv tool install --force --python 3.12 "${PKG_SPEC}"
 uv tool update-shell >/dev/null 2>&1 || true
 

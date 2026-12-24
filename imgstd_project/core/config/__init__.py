@@ -85,4 +85,5 @@ from .downloads import (  # noqa: E402, F401
     download_model_weights,
     install_imgstd_rs_wheel,
     download_vidstd_fast_binary,
+    ensure_ffmpeg_installed,
 )

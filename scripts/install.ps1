@@ -25,6 +25,22 @@ if (-not (Get-Command uv -ErrorAction SilentlyContinue)) {
     throw "Failed to locate 'uv' after installation. Please restart PowerShell and re-run."
 }
 
+# Ensure ffmpeg is installed (full Gyan.FFmpeg build supports GPU NVDEC / D3D11VA decode)
+if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
+    $WingetCmd = Get-Command winget -ErrorAction SilentlyContinue
+    if ($WingetCmd) {
+        Write-Host "[*] 'ffmpeg' not found - installing Gyan.FFmpeg via winget..." -ForegroundColor Cyan
+        $ErrorActionPreference = "Continue"
+        & winget install -e --id Gyan.FFmpeg --accept-source-agreements --accept-package-agreements
+        $WgLinks = Join-Path $env:LOCALAPPDATA "Microsoft\WinGet\Links"
+        if (Test-Path $WgLinks) {
+            $env:Path = "$WgLinks;$env:Path"
+        }
+    } else {
+        Write-Host "[*] 'ffmpeg' not found and winget unavailable - 'vidstd setup' will install bundled imageio-ffmpeg fallback." -ForegroundColor Yellow
+    }
+}
+
 # In PowerShell 5.1, native tools writing progress/info to stderr trigger NativeCommandError under 'Stop'
 $ErrorActionPreference = "Continue"
 & uv tool install --force --python 3.12 $PkgSpec

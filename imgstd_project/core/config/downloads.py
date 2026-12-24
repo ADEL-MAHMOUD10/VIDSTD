@@ -872,3 +872,94 @@ def download_vidstd_fast_binary(
             except OSError:
                 pass
         raise
+
+
+def ensure_ffmpeg_installed(quiet: bool = False, allow_system_pkg_mgr: bool = True) -> Dict[str, Any]:
+    """
+    Ensures an `ffmpeg` binary is available for VIDSTD audio/video/subtitle pipelines:
+      1. If `ffmpeg` is already resolvable (PATH or `imageio_ffmpeg`), returns immediately.
+      2. Best-effort system package manager install (`winget` Gyan.FFmpeg on Windows,
+         `brew` on macOS, or `apt-get`/`dnf`/`pacman` on Linux when root) for full GPU hwaccel builds.
+      3. Zero-admin fallback: installs `imageio-ffmpeg>=0.5.1` into the active Python environment
+         so `resolve_ffmpeg_exe()` works immediately on every OS without admin privileges.
+    """
+    import shutil
+    import subprocess
+    from ..audio_panns import resolve_ffmpeg_exe
+
+    existing = resolve_ffmpeg_exe()
+    if existing:
+        src = "system" if shutil.which("ffmpeg") else "imageio-ffmpeg"
+        return {"model_id": "ffmpeg", "status": "already_ready", "source": src, "path": existing}
+
+    if allow_system_pkg_mgr:
+        try:
+            if sys.platform == "win32":
+                winget = shutil.which("winget")
+                if winget:
+                    if not quiet:
+                        print("[*] `ffmpeg` not found — installing Gyan.FFmpeg via winget...", flush=True)
+                    subprocess.run(
+                        [
+                            winget, "install", "-e", "--id", "Gyan.FFmpeg",
+                            "--accept-source-agreements", "--accept-package-agreements",
+                        ],
+                        stdout=subprocess.DEVNULL if quiet else None,
+                        stderr=subprocess.DEVNULL if quiet else None,
+                        timeout=240,
+                        check=False,
+                    )
+                    wg_links = os.path.join(os.environ.get("LOCALAPPDATA", ""), "Microsoft", "WinGet", "Links")
+                    if wg_links and os.path.isdir(wg_links) and wg_links.lower() not in os.environ.get("PATH", "").lower():
+                        os.environ["PATH"] = f"{wg_links}{os.pathsep}{os.environ.get('PATH', '')}"
+                    found = resolve_ffmpeg_exe()
+                    if found:
+                        return {"model_id": "ffmpeg", "status": "installed (winget)", "source": "system", "path": found}
+            elif sys.platform == "darwin":
+                brew = shutil.which("brew")
+                if brew:
+                    if not quiet:
+                        print("[*] `ffmpeg` not found — installing via Homebrew...", flush=True)
+                    subprocess.run(
+                        [brew, "install", "ffmpeg"],
+                        stdout=subprocess.DEVNULL if quiet else None,
+                        stderr=subprocess.DEVNULL if quiet else None,
+                        timeout=240,
+                        check=False,
+                    )
+                    found = resolve_ffmpeg_exe()
+                    if found:
+                        return {"model_id": "ffmpeg", "status": "installed (brew)", "source": "system", "path": found}
+            elif sys.platform.startswith("linux") and hasattr(os, "geteuid") and os.geteuid() == 0:
+                for mgr, args in (
+                    ("apt-get", ["apt-get", "install", "-y", "ffmpeg"]),
+                    ("dnf", ["dnf", "install", "-y", "ffmpeg"]),
+                    ("pacman", ["pacman", "-S", "--noconfirm", "ffmpeg"]),
+                ):
+                    if shutil.which(mgr):
+                        if not quiet:
+                            print(f"[*] `ffmpeg` not found — installing via {mgr}...", flush=True)
+                        subprocess.run(
+                            args,
+                            stdout=subprocess.DEVNULL if quiet else None,
+                            stderr=subprocess.DEVNULL if quiet else None,
+                            timeout=240,
+                            check=False,
+                        )
+                        found = resolve_ffmpeg_exe()
+                        if found:
+                            return {"model_id": "ffmpeg", "status": f"installed ({mgr})", "source": "system", "path": found}
+                        break
+        except Exception:
+            pass
+
+    # Universal zero-admin fallback: bundled static ffmpeg via imageio-ffmpeg
+    try:
+        _pkg()._auto_install_python_deps(["imageio-ffmpeg>=0.5.1"], quiet=quiet)
+        found = resolve_ffmpeg_exe()
+        if found:
+            return {"model_id": "ffmpeg", "status": "installed (imageio-ffmpeg)", "source": "imageio-ffmpeg", "path": found}
+    except Exception as exc:
+        return {"model_id": "ffmpeg", "status": f"failed ({exc})", "source": None, "path": None}
+
+    return {"model_id": "ffmpeg", "status": "missing", "source": None, "path": None}
