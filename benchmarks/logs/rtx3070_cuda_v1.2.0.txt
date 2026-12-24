@@ -1,0 +1,46 @@
+# Verified Raw Log — Windows NVIDIA RTX 3070 (VIDSTD v1.2.0 / CUDA 12)
+# Environment: Windows, Python 3.12.16 (uv tool), 12 cores, NVIDIA GeForce RTX 3070, CUDA 12 pip_cu12, onnxruntime-gpu 1.23.2
+# Input Clip: output.mp4 (Interstellar 5-min excerpt, 1920x1080 @ 23.976 FPS, H.264 High yuv420p, ~1.89 Mbps, 7,224 frames, 301.3s)
+# Scene Model: mobileclip2-s2
+
+Command: vidstd vid-ref output.mp4 --smolvlm2 --stt -o outvidvlm11.vidstd
+
+[*] Encoding semantic reference: output.mp4
+[*] GPU detected: NVIDIA GeForce RTX 3070 (ONNX Runtime: CUDAExecutionProvider)
+[*] Stream initialized: 1920x1080 @ 23.976 FPS | Audio: True (PANNs-ONNX, 0 peaks) | Decode: ffmpeg-cuda (GPU NVDEC + scale_cuda) [640x360 proxy + 1920x1080 keyframes] | ORT: CUDAExecutionProvider | Mode: SEMANTIC_REF (~2.0 FPS)
+[*] Running semantic keyframe comprehension & OCR (Frame 0000)...
+[*] Downloading & caching faster-whisper 'tiny' (cuda/float16)...
+[+] Opening keyframe complete. Analyzing sampled timeline & scene transitions...
+[*] Scene cut detected at frame 384 (16.02s) -> Scene 002
+[*] Scene cut detected at frame 392 (16.35s) -> Scene 003
+[*] Processed frame 556 / 7224 (7.7%) | Scenes: 3 | Timeline Speed: 27.4 FPS
+[*] Scene cut detected at frame 556 (23.19s) -> Scene 004
+[*] Scene cut detected at frame 720 (30.03s) -> Scene 005
+[*] Processed frame 1080 / 7224 (15.0%) | Scenes: 5 | Timeline Speed: 33.2 FPS
+[*] Processed frame 1644 / 7224 (22.8%) | Scenes: 5 | Timeline Speed: 47.7 FPS
+[*] Scene cut detected at frame 1900 (79.25s) -> Scene 006
+[*] Processed frame 2256 / 7224 (31.2%) | Scenes: 6 | Timeline Speed: 53.9 FPS
+[*] Scene cut detected at frame 2816 (117.45s) -> Scene 007
+[*] Processed frame 2844 / 7224 (39.4%) | Scenes: 7 | Timeline Speed: 60.1 FPS
+[*] Processed frame 3444 / 7224 (47.7%) | Scenes: 7 | Timeline Speed: 70.2 FPS
+[*] Processed frame 3900 / 7224 (54.0%) | Scenes: 7 | Timeline Speed: 77.9 FPS
+[*] Processed frame 4468 / 7224 (61.8%) | Scenes: 7 | Timeline Speed: 86.1 FPS
+[*] Processed frame 5012 / 7224 (69.4%) | Scenes: 7 | Timeline Speed: 93.1 FPS
+[*] Processed frame 5592 / 7224 (77.4%) | Scenes: 7 | Timeline Speed: 100.5 FPS
+[*] Processed frame 6168 / 7224 (85.4%) | Scenes: 7 | Timeline Speed: 107.2 FPS
+[*] Processed frame 6724 / 7224 (93.1%) | Scenes: 7 | Timeline Speed: 112.9 FPS
+[+] Audio-visual fusion complete: 44 foreground audio events aligned to scenes.
+[+] Transcript extracted (faster-whisper:tiny): 92 segments.
+[+] Video encoding finished in 65508.25 ms
+    - Saved to:          outvidvlm11.vidstd
+    - Processed On:      GPU (NVIDIA GeForce RTX 3070 via CUDAExecutionProvider)
+    - Video Decode:      ffmpeg-cuda (GPU NVDEC + scale_cuda) [640x360 proxy + 1920x1080 keyframes]
+    - Scene Model:       mobileclip2-s2 (SmolVLM2: ON)
+    - Mode:              SEMANTIC_REF (Lightweight AI Reference)
+    - Total Frames:      7224 (301.3s @ 23.976023976023978 FPS)
+    - Keyframes (I):     16
+    - Tracked Steps (P): 628
+    - Scene Count:       7
+    - Stream SHA-256:    SEMANTIC_REF
+    - Output File Size:  25.4 KB
+    - Timing Breakdown:  Decode=15.79s | KF-Seek=1.71s | Vision(I)=20.83s | Track(P)=1.13s | Audio(PANNs)=1.28s | SmolVLM2=21.89s | Transcript/STT=9.89s (wait 0.00s, parallel)

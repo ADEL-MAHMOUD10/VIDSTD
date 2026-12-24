@@ -74,20 +74,22 @@
 
 ---
 
-## Measured Benchmarks (v1.2.0 Real-World Video & Image)
+## Measured Benchmarks (Verified Raw Logs)
+
+All runs below are backed by verbatim CLI output logs in [`benchmarks/logs/`](benchmarks/logs/) — see [`benchmarks/README.md`](benchmarks/README.md) for clip specs, exact commands, and reproduction steps.
 
 ### Video Semantic Reference (`vidstd vid-ref`, 5-minute 1080p clips)
 
 | Hardware | Clip (5 min, `1920x1080 @ 23.976 FPS`) | Mode / Flags | Scenes / I-Frames / P-Frames | Output Size | Total Time | Speed vs Realtime | Notes / Breakdown |
 |---|---|---|---|---|---|---|---|
-| **Google Colab Tesla T4** (`CUDA 12 pip_cu12` / `NVDEC`) | *Interstellar* (`7,224` frames) | `--smolvlm2 --stt` (`mobileclip2-s0`) | `3` / `13` / `609` (`92` STT segs) | **`24.9 KB`** | **`40.7 s`** | **`7.4x` faster** | `Decode=1.15s \| KF=6.3s \| Vision=13.0s \| Track=3.0s \| Audio=2.9s \| SmolVLM2=8.7s \| STT=4.0s` |
-| **Google Colab Tesla T4** (`CUDA 12 pip_cu12` / `NVDEC`) | *Interstellar* (`7,224` frames) | `--stt` (`mobileclip2-s0`, SmolVLM2 OFF) | `3` / `13` / `609` (`92` STT segs) | **`24.4 KB`** | **`37.2 s`** | **`8.1x` faster** | `Decode=1.13s \| KF=6.7s \| Vision=11.3s \| Track=2.9s \| Audio=3.4s \| STT=3.8s` |
-| **RTX 3070** (`CUDA 12` / `NVDEC`) | *Interstellar* (`7,224` frames) | `--smolvlm2 --stt` (`mobileclip2-s2`) | `7` / `16` / `628` (`92` STT segs) | **`25.4 KB`** | **`65.5 s`** | **`4.6x` faster** | `Decode=15.8s \| KF=1.7s \| Vision=20.8s \| Track=1.1s \| Audio=1.3s \| SmolVLM2=21.9s \| STT=9.9s (wait 0.00s)` |
+| **Google Colab Tesla T4** (`Linux` / `CUDA 12 pip_cu12`) | *Interstellar* (`7,224` frames, `v1.2.1`) | `--stt` (`mobileclip2-s0`) | `3` / `13` / `609` (`92` STT segs) | **`24.4 KB`** | **`37.2 s`** | **`8.1x` faster** | `Decode=1.1s \| KF=6.7s \| Vision=11.3s \| Track=2.9s \| Audio=3.4s \| STT=3.8s` ([log](benchmarks/logs/colab_t4_cuda_v1.2.1.txt)) |
+| **Google Colab Tesla T4** (`Linux` / `CUDA 12 pip_cu12`) | *Interstellar* (`7,224` frames, `v1.2.1`) | `--smolvlm2 --stt` (`mobileclip2-s0`) | `3` / `13` / `609` (`92` STT segs) | **`24.9 KB`** | **`40.7 s`** | **`7.4x` faster** | `Decode=1.2s \| KF=6.3s \| Vision=13.0s \| Track=3.0s \| Audio=2.9s \| SmolVLM2=8.7s \| STT=4.0s` ([log](benchmarks/logs/colab_t4_cuda_v1.2.1.txt)) |
+| **RTX 3070** (`CUDA 12` / `NVDEC`) | *Interstellar* (`7,224` frames, `v1.2.0`) | `--smolvlm2 --stt` (`mobileclip2-s2`) | `7` / `16` / `628` (`92` STT segs) | **`25.4 KB`** | **`65.5 s`** | **`4.6x` faster** | `Decode=15.8s \| KF=1.7s \| Vision=20.8s \| Track=1.1s \| Audio=1.3s \| SmolVLM2=21.9s \| STT=9.9s (wait 0.00s)` ([log](benchmarks/logs/rtx3070_cuda_v1.2.0.txt)) |
 | **RTX 3070** (`CUDA 12` / `NVDEC`) | *Interstellar* (`7,224` frames) | `--smolvlm2 --stt` (5 cuts, pre-refresh) | `5` / `5` / `639` (`92` STT segs) | **`21.8 KB`** | **`42.5 s`** | **`7.1x` faster** | `Decode=14.6s \| KF=0.5s \| Vision=11.5s \| Track=0.9s \| Audio=1.3s \| SmolVLM2=11.6s \| STT=7.8s (wait 0.00s)` |
 | **RTX 3070** (`DirectML` before CUDA 12) | *Interstellar* (`7,224` frames) | `--smolvlm2 --stt` (baseline) | `5` / `5` / `639` | `21.0 KB` | `234.1 s` | `1.3x` faster | Legacy DirectML baseline (**`5.5x` slower** than CUDA 12) |
 | **RTX 3070** (`DirectML`) | *Interstellar* (`7,224` frames) | default fast (`mobileclip2-s2`) | `5` / `5` / `639` | **`12.0 KB`** | **`27.3 s`** | **`11.0x` faster** | `258.3 FPS` peak timeline speed |
-| **AMD Radeon iGPU Laptop** (`DML` + `ffmpeg-cpu noref`) | *Dune* action montage (`7,252` frames) | default fast (`mobileclip2-s0`) | **`53`** / **`56`** / `651` (`165` audio evts) | **`61.8 KB`** | **`48.7 s`** | **`6.2x` faster** | `Decode=0.16s \| KF=4.5s \| Vision=31.7s \| Track=2.6s \| Audio=1.5s` |
-| **AMD Radeon iGPU Laptop** (`DML` + `CPU`) | *Dune* action montage (`7,252` frames) | `--smolvlm2 --stt` (`v1.2.0`) | **`53`** / **`56`** / `651` (`29` STT segs) | **`71.7 KB`** | **`606.0 s`** (`10.1m`) | `0.5x` realtime | Down from **`1,085.1 s` (`18.1m`)** pre-`v1.2.0` (`-8 min` saved via CPU anti-thrashing + `<2s` VLM guard!) |
+| **AMD Radeon iGPU Laptop** (`DML` + `ffmpeg-cpu noref`) | *Dune* action montage (`7,252` frames, `v1.2.0`) | default fast (`mobileclip2-s0`) | **`53`** / **`56`** / `651` (`165` audio evts) | **`61.8 KB`** | **`48.7 s`** | **`6.2x` faster** | `Decode=0.16s \| KF=4.5s \| Vision=31.7s \| Track=2.6s \| Audio=1.5s` ([log](benchmarks/logs/amd_igpu_laptop_v1.2.0.txt)) |
+| **AMD Radeon iGPU Laptop** (`DML` + `CPU`) | *Dune* action montage (`7,252` frames, `v1.2.0`) | `--smolvlm2 --stt` (`v1.2.0`) | **`53`** / **`56`** / `651` (`29` STT segs) | **`71.7 KB`** | **`606.0 s`** (`10.1m`) | `0.5x` realtime | Down from **`1,085.1 s` (`18.1m`)** pre-`v1.2.0` ([log](benchmarks/logs/amd_igpu_laptop_v1.2.0.txt)) |
 
 *(Both `RTX 3070` and `AMD iGPU Laptop` also pass `faster-whisper` in parallel when compatible — `wait 0.00s` on CUDA and when `--smolvlm2` is off.)*
 

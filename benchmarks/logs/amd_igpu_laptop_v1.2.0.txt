@@ -1,0 +1,42 @@
+# Verified Raw Log — Windows AMD Radeon iGPU Laptop (VIDSTD v1.2.0 / DirectML + CPU)
+# Environment: Windows, Python 3.13, AMD Radeon(TM) Graphics (integrated GPU), DirectML + ffmpeg-cpu (noref)
+# Input Clip: output.mp4 (Dune 5-min action montage, 1920x1080 @ 23.976 FPS, 7,252 frames, 302.47s, 53 scenes, 47 audio peaks)
+# Scene Model: mobileclip2-s0
+
+=== Run A: Default Fast Mode (SmolVLM2 OFF) ===
+Command: vidstd vid-ref output.mp4 -o outvidvlmlap2.vidstd
+
+[+] Audio-visual fusion complete: 165 foreground audio events aligned to scenes.
+[+] Video encoding finished in 48705.98 ms
+    - Saved to:          outvidvlmlap2.vidstd
+    - Processed On:      GPU (AMD Radeon(TM) Graphics via DmlExecutionProvider)
+    - Video Decode:      ffmpeg-cpu (noref) [640x360 proxy + 1920x1080 keyframes]
+    - Scene Model:       mobileclip2-s0 (SmolVLM2: OFF)
+    - Mode:              SEMANTIC_REF (Lightweight AI Reference)
+    - Total Frames:      7252 (302.47s @ 23.976023976023978 FPS)
+    - Keyframes (I):     56
+    - Tracked Steps (P): 651
+    - Scene Count:       53
+    - Stream SHA-256:    SEMANTIC_REF
+    - Output File Size:  61.8 KB
+    - Timing Breakdown:  Decode=0.16s | KF-Seek=4.49s | Vision(I)=31.68s | Track(P)=2.64s | Audio(PANNs)=1.54s | Transcript/STT=0.06s (wait 0.00s, parallel)
+
+=== Run B: --smolvlm2 --stt (Full 7-Model Pipeline) ===
+Command: vidstd vid-ref output.mp4 --smolvlm2 --stt -o outvidvlmlap2.vidstd
+
+[+] Audio-visual fusion complete: 165 foreground audio events aligned to scenes.
+[*] Downloading & caching faster-whisper 'tiny' (cpu/int8)...
+[+] Transcript extracted (faster-whisper:tiny): 29 segments.
+[+] Video encoding finished in 605991.54 ms
+    - Saved to:          outvidvlmlap2.vidstd
+    - Processed On:      GPU (AMD Radeon(TM) Graphics via DmlExecutionProvider)
+    - Video Decode:      ffmpeg-cpu (noref) [640x360 proxy + 1920x1080 keyframes]
+    - Scene Model:       mobileclip2-s0 (SmolVLM2: ON)
+    - Mode:              SEMANTIC_REF (Lightweight AI Reference)
+    - Total Frames:      7252 (302.47s @ 23.976023976023978 FPS)
+    - Keyframes (I):     56
+    - Tracked Steps (P): 651
+    - Scene Count:       53
+    - Stream SHA-256:    SEMANTIC_REF
+    - Output File Size:  71.7 KB
+    - Timing Breakdown:  Decode=0.17s | KF-Seek=4.99s | Vision(I)=247.02s | Track(P)=3.05s | Audio(PANNs)=1.63s | SmolVLM2=321.68s | Transcript/STT=16.58s

@@ -1,0 +1,82 @@
+# Verified Raw Log — Google Colab Tesla T4 (Linux x86_64, VIDSTD v1.2.1)
+# Environment: Google Colab (Ubuntu, Python 3.12.3, 2 vCPU, Tesla T4 GPU, CUDA 12 pip_cu12, onnxruntime-gpu 1.23.2)
+# Input Clip: output.mp4 (Interstellar 5-min excerpt, 1920x1080 @ 23.976 FPS, H.264 High yuv420p, ~1.89 Mbps, 7,224 frames, 301.3s)
+# Scene Model: mobileclip2-s0 (Warm runs after initial model download)
+
+=== Run A: --stt (SmolVLM2 OFF) ===
+Command: /root/.local/bin/vidstd vid-ref "output.mp4" --stt -o "video_ref2.vidstd"
+
+[*] Encoding semantic reference: output.mp4
+[*] GPU detected: Tesla T4 (ONNX Runtime: CUDAExecutionProvider)
+[*] Stream initialized: 1920x1080 @ 23.976 FPS | Audio: True (PANNs-ONNX, 0 peaks) | Decode: ffmpeg-cuda (GPU NVDEC + scale_cuda) [640x360 proxy + 1920x1080 keyframes] | ORT: CUDAExecutionProvider | Mode: SEMANTIC_REF (~2.0 FPS)
+[*] Running semantic keyframe comprehension & OCR (Frame 0000)...
+[+] Opening keyframe complete. Analyzing sampled timeline & scene transitions...
+[*] Scene cut detected at frame 384 (16.02s) -> Scene 002
+[*] Processed frame 556 / 7224 (7.7%) | Scenes: 2 | Timeline Speed: 31.4 FPS
+[*] Processed frame 1140 / 7224 (15.8%) | Scenes: 2 | Timeline Speed: 60.1 FPS
+[*] Processed frame 1716 / 7224 (23.8%) | Scenes: 2 | Timeline Speed: 86.0 FPS
+[*] Scene cut detected at frame 1896 (79.08s) -> Scene 003
+[*] Processed frame 2340 / 7224 (32.4%) | Scenes: 3 | Timeline Speed: 111.8 FPS
+[*] Processed frame 3072 / 7224 (42.5%) | Scenes: 3 | Timeline Speed: 137.1 FPS
+[*] Processed frame 3636 / 7224 (50.3%) | Scenes: 3 | Timeline Speed: 151.1 FPS
+[*] Processed frame 4152 / 7224 (57.5%) | Scenes: 3 | Timeline Speed: 159.8 FPS
+[*] Processed frame 4716 / 7224 (65.3%) | Scenes: 3 | Timeline Speed: 173.7 FPS
+[*] Processed frame 5264 / 7224 (72.9%) | Scenes: 3 | Timeline Speed: 186.2 FPS
+[*] Processed frame 5808 / 7224 (80.4%) | Scenes: 3 | Timeline Speed: 196.2 FPS
+[*] Processed frame 6348 / 7224 (87.9%) | Scenes: 3 | Timeline Speed: 202.0 FPS
+[*] Processed frame 6924 / 7224 (95.8%) | Scenes: 3 | Timeline Speed: 208.9 FPS
+[+] Audio-visual fusion complete: 44 foreground audio events aligned to scenes.
+[*] Downloading & caching faster-whisper 'tiny' (cuda/float16)...
+[+] Transcript extracted (faster-whisper:tiny): 92 segments.
+[+] Video encoding finished in 37241.48 ms
+    - Saved to:          video_ref2.vidstd
+    - Processed On:      GPU (Tesla T4 via CUDAExecutionProvider)
+    - Video Decode:      ffmpeg-cuda (GPU NVDEC + scale_cuda) [640x360 proxy + 1920x1080 keyframes]
+    - Scene Model:       mobileclip2-s0 (SmolVLM2: OFF)
+    - Mode:              SEMANTIC_REF (Lightweight AI Reference)
+    - Total Frames:      7224 (301.3s @ 23.976023976023978 FPS)
+    - Keyframes (I):     13
+    - Tracked Steps (P): 609
+    - Scene Count:       3
+    - Stream SHA-256:    SEMANTIC_REF
+    - Output File Size:  24.4 KB
+    - Timing Breakdown:  Decode=1.13s | KF-Seek=6.73s | Vision(I)=11.26s | Track(P)=2.92s | Audio(PANNs)=3.37s | Transcript/STT=3.76s
+
+=== Run B: --smolvlm2 --stt (Full 7-Model Pipeline) ===
+Command: /root/.local/bin/vidstd vid-ref "output.mp4" --smolvlm2 --stt -o "video_refvlm2.vidstd"
+
+[*] Encoding semantic reference: output.mp4
+[*] GPU detected: Tesla T4 (ONNX Runtime: CUDAExecutionProvider)
+[*] Stream initialized: 1920x1080 @ 23.976 FPS | Audio: True (PANNs-ONNX, 0 peaks) | Decode: ffmpeg-cuda (GPU NVDEC + scale_cuda) [640x360 proxy + 1920x1080 keyframes] | ORT: CUDAExecutionProvider | Mode: SEMANTIC_REF (~2.0 FPS)
+[*] Running semantic keyframe comprehension & OCR (Frame 0000)...
+[+] Opening keyframe complete. Analyzing sampled timeline & scene transitions...
+[*] Scene cut detected at frame 384 (16.02s) -> Scene 002
+[*] Processed frame 556 / 7224 (7.7%) | Scenes: 2 | Timeline Speed: 36.8 FPS
+[*] Processed frame 1140 / 7224 (15.8%) | Scenes: 2 | Timeline Speed: 69.9 FPS
+[*] Processed frame 1716 / 7224 (23.8%) | Scenes: 2 | Timeline Speed: 99.1 FPS
+[*] Scene cut detected at frame 1896 (79.08s) -> Scene 003
+[*] Processed frame 2340 / 7224 (32.4%) | Scenes: 3 | Timeline Speed: 108.7 FPS
+[*] Processed frame 3072 / 7224 (42.5%) | Scenes: 3 | Timeline Speed: 130.1 FPS
+[*] Processed frame 3636 / 7224 (50.3%) | Scenes: 3 | Timeline Speed: 143.4 FPS
+[*] Processed frame 4152 / 7224 (57.5%) | Scenes: 3 | Timeline Speed: 155.5 FPS
+[*] Processed frame 4716 / 7224 (65.3%) | Scenes: 3 | Timeline Speed: 170.1 FPS
+[*] Processed frame 5264 / 7224 (72.9%) | Scenes: 3 | Timeline Speed: 182.1 FPS
+[*] Processed frame 5808 / 7224 (80.4%) | Scenes: 3 | Timeline Speed: 191.9 FPS
+[*] Processed frame 6348 / 7224 (87.9%) | Scenes: 3 | Timeline Speed: 197.9 FPS
+[*] Processed frame 6924 / 7224 (95.8%) | Scenes: 3 | Timeline Speed: 204.8 FPS
+[+] Audio-visual fusion complete: 44 foreground audio events aligned to scenes.
+[*] Downloading & caching faster-whisper 'tiny' (cuda/float16)...
+[+] Transcript extracted (faster-whisper:tiny): 92 segments.
+[+] Video encoding finished in 40716.79 ms
+    - Saved to:          video_refvlm2.vidstd
+    - Processed On:      GPU (Tesla T4 via CUDAExecutionProvider)
+    - Video Decode:      ffmpeg-cuda (GPU NVDEC + scale_cuda) [640x360 proxy + 1920x1080 keyframes]
+    - Scene Model:       mobileclip2-s0 (SmolVLM2: ON)
+    - Mode:              SEMANTIC_REF (Lightweight AI Reference)
+    - Total Frames:      7224 (301.3s @ 23.976023976023978 FPS)
+    - Keyframes (I):     13
+    - Tracked Steps (P): 609
+    - Scene Count:       3
+    - Stream SHA-256:    SEMANTIC_REF
+    - Output File Size:  24.9 KB
+    - Timing Breakdown:  Decode=1.15s | KF-Seek=6.34s | Vision(I)=13.02s | Track(P)=3.00s | Audio(PANNs)=2.93s | SmolVLM2=8.67s | Transcript/STT=3.97s
