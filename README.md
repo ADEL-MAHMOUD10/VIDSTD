@@ -80,6 +80,8 @@
 
 | Hardware | Clip (5 min, `1920x1080 @ 23.976 FPS`) | Mode / Flags | Scenes / I-Frames / P-Frames | Output Size | Total Time | Speed vs Realtime | Notes / Breakdown |
 |---|---|---|---|---|---|---|---|
+| **Google Colab Tesla T4** (`CUDA 12 pip_cu12` / `NVDEC`) | *Interstellar* (`7,224` frames) | `--smolvlm2 --stt` (`mobileclip2-s0`) | `3` / `13` / `609` (`92` STT segs) | **`24.9 KB`** | **`40.7 s`** | **`7.4x` faster** | `Decode=1.15s \| KF=6.3s \| Vision=13.0s \| Track=3.0s \| Audio=2.9s \| SmolVLM2=8.7s \| STT=4.0s` |
+| **Google Colab Tesla T4** (`CUDA 12 pip_cu12` / `NVDEC`) | *Interstellar* (`7,224` frames) | `--stt` (`mobileclip2-s0`, SmolVLM2 OFF) | `3` / `13` / `609` (`92` STT segs) | **`24.4 KB`** | **`37.2 s`** | **`8.1x` faster** | `Decode=1.13s \| KF=6.7s \| Vision=11.3s \| Track=2.9s \| Audio=3.4s \| STT=3.8s` |
 | **RTX 3070** (`CUDA 12` / `NVDEC`) | *Interstellar* (`7,224` frames) | `--smolvlm2 --stt` (`mobileclip2-s2`) | `7` / `16` / `628` (`92` STT segs) | **`25.4 KB`** | **`65.5 s`** | **`4.6x` faster** | `Decode=15.8s \| KF=1.7s \| Vision=20.8s \| Track=1.1s \| Audio=1.3s \| SmolVLM2=21.9s \| STT=9.9s (wait 0.00s)` |
 | **RTX 3070** (`CUDA 12` / `NVDEC`) | *Interstellar* (`7,224` frames) | `--smolvlm2 --stt` (5 cuts, pre-refresh) | `5` / `5` / `639` (`92` STT segs) | **`21.8 KB`** | **`42.5 s`** | **`7.1x` faster** | `Decode=14.6s \| KF=0.5s \| Vision=11.5s \| Track=0.9s \| Audio=1.3s \| SmolVLM2=11.6s \| STT=7.8s (wait 0.00s)` |
 | **RTX 3070** (`DirectML` before CUDA 12) | *Interstellar* (`7,224` frames) | `--smolvlm2 --stt` (baseline) | `5` / `5` / `639` | `21.0 KB` | `234.1 s` | `1.3x` faster | Legacy DirectML baseline (**`5.5x` slower** than CUDA 12) |
